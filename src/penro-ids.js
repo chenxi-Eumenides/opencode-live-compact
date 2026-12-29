@@ -1,4 +1,4 @@
-// Derived from Penro Loop v1.2.0 by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE-PENRO.
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE.
 // 归档标识（session/cut/fold/ingress）的合法性校验与目标解析，供 recall 鉴权与分页共用。
 // Session, cut and fold IDs are always single identifiers.
 export const validId = (id) => typeof id === "string" && /^[A-Za-z0-9_@.-]{1,240}$/.test(id) && !id.includes("..");

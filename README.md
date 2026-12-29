@@ -2,7 +2,7 @@
 
 面向 **OpenCode V2** 的零外部依赖纯 ESM 上下文压缩插件。将 **Live Compact（L1 入站归档 + L2 本地确定性小切）** 与 **Penro Loop v1.2.0（L3 缓存经济学阶段折叠 + Shadow 无损原文归档）** 融合为三层引擎：所有压缩只在请求期投影生效，**不破坏原始会话历史**，被压缩的工具输出与历史阶段均可通过工具按需精确召回。
 
-> 版权与衍生声明详见 [LICENSE](LICENSE)（MIT）、[LICENSE-PENRO](LICENSE-PENRO)（Apache-2.0）与 [NOTICE](NOTICE)。
+> 本项目采用 [Apache License 2.0](LICENSE) 开源；上游衍生归属与第三方许可详见 [NOTICE](NOTICE) 与 [LICENSE-MIT](LICENSE-MIT)。
 
 ---
 
@@ -194,5 +194,5 @@ npm run build:bundle
 
 ## 许可证
 
-- 原创及 Live Compact 移植部分采用 [MIT License](LICENSE)。
-- Penro Loop 衍生算法与策略部分保留 [Apache License 2.0](LICENSE-PENRO)，详情见 [NOTICE](NOTICE)。
+- 本项目整体采用 [Apache License 2.0](LICENSE) 发布。
+- 衍生自 Pi Live Compact / DSH Live Compact 的部分保留原 [MIT License](LICENSE-MIT) 版权声明，Penro Loop 衍生归属与改动说明详见 [NOTICE](NOTICE)。

@@ -1,5 +1,5 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
-// Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for OpenCode messages and Shadow.
+// Apache-2.0, see NOTICE and LICENSE. Adapted for OpenCode messages and Shadow.
 // 结构化消息视图：JSON 预览、缩进布局与按行安全分片，保证归档行在 token 预算内可重新拼接。
 import { estimateTokens as tokens } from "./plan.js";
 const lex = /"(?:\\[\s\S]|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g;

@@ -1,5 +1,5 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
-// Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for OpenCode Live Compact.
+// Apache-2.0, see NOTICE and LICENSE. Adapted for OpenCode Live Compact.
 /**
  * 策略核心：库存划分 → 期望收益决策（含物理窗口与价格悬崖保护）→  obedient notice 与多区间边界校验。
  * Penro Loop paper-v1 Unified Expected-Value Context Policy Core (Low-Coupling 3-Layer Module)

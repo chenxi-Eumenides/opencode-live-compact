@@ -1,4 +1,4 @@
-// Derived from Penro Loop by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE-PENRO.
+// Derived from Penro Loop by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE.
 // 归档目录生成：把消息折叠成带行号的目录与内联目录文本，供 fold checkpoint 使用。
 import { estimateTokens, isCard, safeSliceStart, textOf, tokenQuarters } from "./plan.js";
 import { readable } from "./penro-structure-view.js";

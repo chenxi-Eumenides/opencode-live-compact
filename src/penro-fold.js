@@ -1,4 +1,4 @@
-// Derived from Penro Loop by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE-PENRO.
+// Derived from Penro Loop by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE.
 // OpenCode owns the log. Only return native drafts at a completed boundary.
 import { randomUUID } from "node:crypto";
 import {

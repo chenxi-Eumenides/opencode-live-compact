@@ -1,5 +1,5 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
-// Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for OpenCode Live Compact.
+// Apache-2.0, see NOTICE and LICENSE. Adapted for OpenCode Live Compact.
 // 模型价格卡与宿主价格归一化：用于把 token 用量换算成 USD 成本估算。
 // [uncachedIn, cachedIn, output] per 1M tokens (USD).
 

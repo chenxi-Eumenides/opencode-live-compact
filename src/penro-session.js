@@ -1,5 +1,5 @@
 // Adapted from the Penro Loop integration in DSH Live Compact.
-// Apache-2.0 portions by Xiangjin Xie. See NOTICE and LICENSE-PENRO.
+// Apache-2.0 portions by Xiangjin Xie. See NOTICE and LICENSE.
 // 适配 OpenCode V2：去掉 pi-compaction 依赖，补齐跨进程序列化/恢复与立即 commitFoldNow。
 import { basename } from "node:path";
 import { failedCalls, readTargets } from "./penro-read-targets.js";

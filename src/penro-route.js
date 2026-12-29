@@ -1,5 +1,5 @@
 // 路由前置判断：会话暂停状态与 append-only 推理保护（OpenCode V2 投影消息格式）。
-// Derived from Penro Loop v1.2.0 by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE-PENRO.
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE.
 // Adapted from pi-live-compact/src/penro-route.js for OpenCode V2 projected messages.
 
 /**

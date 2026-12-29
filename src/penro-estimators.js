@@ -1,5 +1,5 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
-// Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for OpenCode Live Compact.
+// Apache-2.0, see NOTICE and LICENSE. Adapted for OpenCode Live Compact.
 /**
  * 在线估计器：冷启动先验 + 有界自适应（tau、步长分位数、offload 概率、摘要比例）。
  * 所有常量集中在 POLICY_PRIORS，策略层不直接持有经验参数。

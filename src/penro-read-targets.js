@@ -1,5 +1,5 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
-// Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for OpenCode messages and Shadow.
+// Apache-2.0, see NOTICE and LICENSE. Adapted for OpenCode messages and Shadow.
 // 从工具调用参数（含 shell 命令）提取被读取的归档目标，用于判断是否发生归档回读。
 import { basename, posix } from 'node:path';
 const toPosix = (p) => p.replaceAll('\\', '/');

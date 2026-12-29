@@ -1,5 +1,5 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
-// Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for OpenCode Live Compact.
+// Apache-2.0, see NOTICE and LICENSE. Adapted for OpenCode Live Compact.
 // 策略预设与默认 lambda（保守系数）解析。
 
 export const DEFAULT_ACTIVE_WORK_HYSTERESIS = 2;

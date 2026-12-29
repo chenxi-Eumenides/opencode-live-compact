@@ -1,5 +1,5 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
-// Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for OpenCode Live Compact (L1 入站归档).
+// Apache-2.0, see NOTICE and LICENSE. Adapted for OpenCode Live Compact (L1 入站归档).
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { validArchiveId } from "./penro-ids.js";
