@@ -36,9 +36,9 @@ function sessionKey(sessionId) {
   return createHash("sha256").update(sessionId).digest("hex").slice(0, 32);
 }
 
-function resolveStateDir(stateDir, env = process.env) {
+function resolveStateDir(stateDir, runtimeContext = process.env) {
   if (typeof stateDir === "string" && stateDir.trim() !== "") return stateDir;
-  return defaultStateDir(env);
+  return defaultStateDir(runtimeContext);
 }
 
 /**
@@ -75,7 +75,7 @@ export function sessionStatePath(sessionId, stateDir, env = process.env) {
 
 function telemetryOptions(options = {}) {
   const out = {};
-  for (const key of ["logPath", "stateDir", "logMaxKb", "env", "debug"]) {
+  for (const key of ["logPath", "stateDir", "logMaxKb", "ctx", "env", "debug"]) {
     if (options[key] !== undefined) out[key] = options[key];
   }
   return out;
@@ -189,8 +189,8 @@ function normalizeLoadedState(raw, sessionId, path, options = {}) {
  * 读取会话状态。文件不存在返回空状态；损坏/不匹配/IO 失败记录错误后返回空状态。
  */
 export function loadSessionState(sessionId, stateDir, options = {}) {
-  const env = options.env ?? process.env;
-  const path = sessionStatePath(sessionId, stateDir, env);
+  const runtimeCtx = { ctx: options.ctx, env: options.env ?? process.env };
+  const path = sessionStatePath(sessionId, stateDir, runtimeCtx);
   let fd;
   try {
     const info = lstatSync(path, { throwIfNoEntry: false });
@@ -245,8 +245,8 @@ export function saveSessionState(state, stateDir, options = {}) {
   if (!isPlainObject(state) || typeof state.sessionId !== "string" || state.sessionId.trim() === "") {
     throw new TypeError("saveSessionState 需要包含 sessionId 的状态对象");
   }
-  const env = options.env ?? process.env;
-  const dir = join(resolveStateDir(stateDir, env), "sessions");
+  const runtimeCtx = { ctx: options.ctx, env: options.env ?? process.env };
+  const dir = join(resolveStateDir(stateDir, runtimeCtx), "sessions");
   const key = sessionKey(state.sessionId);
   const path = join(dir, `${key}.json`);
   const updatedAt = new Date().toISOString();
@@ -313,8 +313,8 @@ export function saveSessionState(state, stateDir, options = {}) {
  * 删除会话状态文件。文件不存在返回 false；IO 失败记录错误并抛出。
  */
 export function deleteSessionState(sessionId, stateDir, options = {}) {
-  const env = options.env ?? process.env;
-  const path = sessionStatePath(sessionId, stateDir, env);
+  const runtimeCtx = { ctx: options.ctx, env: options.env ?? process.env };
+  const path = sessionStatePath(sessionId, stateDir, runtimeCtx);
   try {
     const info = lstatSync(path, { throwIfNoEntry: false });
     if (!info) return false;

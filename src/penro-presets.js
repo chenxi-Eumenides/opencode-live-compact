@@ -14,7 +14,7 @@ export const fidelityContract = [
   "Check original evidence before correcting a fact.",
 ].join("\n");
 
-export function resolvePreset(value = process.env.OPENCODE_LIVE_COMPACT_PRESET?.trim() || process.env.PENRO_PRESET?.trim() || "latest") {
+export function resolvePreset(value = "latest") {
   if (value === "vnext") return "latest";
   if (value === "latest" || value === "paper-v1" || value === "experimental") return value;
   throw Error("Unknown preset. Choose latest, vnext, experimental or paper-v1.");

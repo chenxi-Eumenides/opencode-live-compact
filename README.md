@@ -98,12 +98,15 @@ bun build ./src/index.js --target=bun --format=esm --outfile ~/.config/opencode/
 
 ## 配置与按模型覆盖
 
-配置文件默认位于 `~/.config/opencode/live-compact.jsonc`（支持 JSONC 注释与尾随逗号），**无需创建即可按内置默认值运行**。修改配置后通过文件 `mtimeMs` 自动热重载，下一轮请求立即生效。
+插件跟随 OpenCode 运行时配置与目录约定，**不定义也不依赖任何自定义插件环境变量**，且**无需创建配置文件即可按内置默认值运行**。
 
-环境变量覆盖：
-- `OPENCODE_LIVE_COMPACT_CONFIG`：自定义配置文件路径
-- `OPENCODE_LIVE_COMPACT_STATE_DIR`：自定义状态与 Shadow 归档目录（默认 `$XDG_STATE_HOME/opencode-live-compact` 或 `~/.local/state/opencode-live-compact`）
-- `OPENCODE_LIVE_COMPACT_DEBUG=1`：开启更详细的调试事件日志
+配置来源按优先级（低 → 高）自动合并：
+1. **内置默认值**
+2. **用户级配置文件**：`<OpenCode 配置目录>/live-compact.jsonc`（目录依次跟随 `ctx.paths.config` → OpenCode 宿主 `OPENCODE_CONFIG_DIR` → 插件所在 `plugins/` 上级目录 → `$XDG_CONFIG_HOME/opencode` 或 `~/.config/opencode`），修改后通过 `mtimeMs` 自动热重载，下一轮请求立即生效
+3. **工作区项目级配置**：`<ctx.location.directory>/.opencode/live-compact.jsonc`（同样支持热重载）
+4. **OpenCode 插件运行时选项（`ctx.options`）**：在 `opencode.jsonc` 的 `"plugins"` 数组中通过 `{ "package": "<包名或本地插件目录>", "options": { ... } }` 直接传入（`models` 会与配置文件按规则键合并，亦支持 `options.configPath` 指定自定义配置文件）
+
+状态与 Shadow 归档目录（`stateDir`）默认跟随 OpenCode 状态目录：`<OpenCode 状态目录>/live-compact`（即 `ctx.paths.state/live-compact` 或 `$XDG_STATE_HOME/opencode/live-compact`，默认 `~/.local/state/opencode/live-compact`），可在配置或 `ctx.options.stateDir` 中覆盖。
 
 ### 快速配置示例
 

@@ -184,10 +184,9 @@ function toolCtx(sessionID, callId = "call_tool") {
   };
 }
 
-function makeEnv(stateDir, dir) {
+function makeEnv(_stateDir, dir) {
   return {
     ...process.env,
-    OPENCODE_LIVE_COMPACT_STATE_DIR: stateDir,
     XDG_STATE_HOME: join(dir, "xdg-state"),
     XDG_CONFIG_HOME: join(dir, "xdg-config"),
   };
@@ -211,12 +210,14 @@ function sleep(ms) {
 // ---------------------------------------------------------------------------
 
 class MockHost {
-  constructor({ configPath, models = [], modelResponses = null, syntheticFailure = false, location = null } = {}) {
+  constructor({ configPath, models = [], modelResponses = null, syntheticFailure = false, location = null, options = {}, paths = null } = {}) {
     this.configPath = configPath;
     this.models = models;
     this.modelResponses = modelResponses;
     this.syntheticFailure = syntheticFailure;
     this.location = location ?? { directory: "/tmp/opencode-live-compact-adapter" };
+    this.options = options;
+    this.paths = paths;
     this.modelListCalls = 0;
     this.sessions = new Map();
     this.tools = new Map();
@@ -243,6 +244,8 @@ class MockHost {
     const host = this;
     return {
       location: host.location,
+      options: host.options,
+      ...(host.paths ? { paths: host.paths } : {}),
       model: {
         async list() {
           host.modelListCalls += 1;
@@ -453,7 +456,7 @@ function readState(sessionID, stateDir, env) {
 describe("插件加载与模型元数据竞态", () => {
   test("导出契约、正常注册与清理；首次 model.list 缺模型时后续请求重试命中", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(configPath, JSON.stringify({ enabled: true, allowSubAgents: true }), "utf8");
     const env = makeEnv(stateDir, dir);
@@ -515,7 +518,7 @@ describe("插件加载与模型元数据竞态", () => {
 
   test("experimental.idle 注册失败时记录警告但不崩溃", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(configPath, JSON.stringify({ enabled: true }), "utf8");
     const env = makeEnv(stateDir, dir);
@@ -536,7 +539,7 @@ describe("插件加载与模型元数据竞态", () => {
 
 describe("L1 入站归档与 live_compact_context 召回", () => {
   function buildHost(dir, { models = [makeModel()] } = {}) {
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -627,7 +630,7 @@ describe("L1 入站归档与 live_compact_context 召回", () => {
 
   test("Shadow 写入失败时 fail-closed，保持原文不变", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(configPath, JSON.stringify({ enabled: true, allowSubAgents: true }), "utf8");
     const env = makeEnv(stateDir, dir);
@@ -681,7 +684,7 @@ describe("L2 本地确定性小切", () => {
 
   test("experimental.idle 落盘 Shadow 与 state.cuts；context 投影为 spine-checkpoint 卡片且持久化历史不变；可 read cut:<id> 召回原文", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -752,7 +755,7 @@ describe("L2 本地确定性小切", () => {
 describe("按模型覆盖 localCut", () => {
   test("模型 A（localCut:false）不产生 L2 切点且 context 看到原文；模型 B 正常小切", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -845,7 +848,7 @@ describe("按模型覆盖 localCut", () => {
 describe("L3 Penro 经济折叠闭环", () => {
   test("step.ended 用量与成本估算 → notice → fold → 投影为 penro_directory 摘要 → read fold:<id> 召回", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1052,7 +1055,7 @@ describe("L3 Penro 经济折叠闭环", () => {
 describe("跨进程持久化", () => {
   test("销毁第一个插件实例后，同 stateDir 的第二个实例恢复 L2 cuts、L3 folds、stats 与 sessionOverrides", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1215,7 +1218,7 @@ describe("跨进程持久化", () => {
 
 describe("/live-compact 命令", () => {
   function commandHost(dir) {
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1323,7 +1326,7 @@ describe("/live-compact 命令", () => {
 describe("子代理过滤", () => {
   test("parentID 存在且 allowSubAgents:false 时跳过 L1/L2/L3 改写，但允许显式 read 已归档内容", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1421,7 +1424,7 @@ describe("子代理过滤", () => {
 describe("回归：synthetic 消息一致性与多工作区实例事件去重", () => {
   test("含 synthetic / skill / location-switched / 非后台 shell 消息时，notice 后执行 fold 成功且不报 No current fold notice", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1525,7 +1528,7 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
 
   test("同进程多工作区插件实例共享会话池：全局事件只记账一次且不覆写 cuts 与 fold grant", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1655,7 +1658,7 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
 
   test("含 provider.internal 断连失败 assistant 时（模拟 seq=993），notice 后 fold 校验通过", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1759,7 +1762,7 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
 
   test("方案 A 对账：上游插件导致历史前缀差异且尾锚未变时安全复用 context 前缀；真实上下文变更仍严格拒绝", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1878,7 +1881,7 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
 
   test("模拟 OpenCode prepareSource 清模块缓存：独立导入的两份 src/index.js 副本仍共享 globalThis 状态池且按 location 过滤，step.ended 只记账 1 次", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -1964,7 +1967,7 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
 
   test("长高熵消息 ID 在 notice 中展示为低熵短句柄（r2..r3），模型复制短句柄提交 fold 成功并可召回原文", async () => {
     const dir = makeTempDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
     const configPath = join(dir, "live-compact.jsonc");
     writeFileSync(
       configPath,
@@ -2054,6 +2057,84 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
       toolCtx("ses_short_handle_e2e", "call_find_short_e2e"),
     );
     assert.ok(findBetaRes.content.includes("SHORT_HANDLE_BETA"));
+
+    await cleanup();
+  });
+
+  test("通过 OpenCode ctx.options 与项目级 .opencode/live-compact.jsonc 配置插件（无需自定义环境变量）", async () => {
+    const dir = makeTempDir();
+    const workspaceDir = join(dir, "workspace");
+    const openCodeConfigDir = join(dir, "opencode-config");
+    const customStateDir = join(dir, "runtime-state");
+    mkdirSync(join(workspaceDir, ".opencode"), { recursive: true });
+    mkdirSync(openCodeConfigDir, { recursive: true });
+
+    // 用户级配置：默认 localCut=true，localCutKeepRounds=5
+    writeFileSync(
+      join(openCodeConfigDir, "live-compact.jsonc"),
+      JSON.stringify({ enabled: true, localCut: true, localCutKeepRounds: 5 }),
+      "utf8",
+    );
+    // 项目级配置：覆盖 localCutKeepRounds=2
+    writeFileSync(
+      join(workspaceDir, ".opencode", "live-compact.jsonc"),
+      JSON.stringify({ localCutKeepRounds: 2, allowSubAgents: true }),
+      "utf8",
+    );
+
+    const dsModel = makeModel({ providerID: "magpie", id: "opencode-go/deepseek-v4.1-flash" });
+    const otherModel = makeModel({ providerID: "magpie", id: "agy-cli/gemini-4-neon" });
+    const env = {
+      ...process.env,
+      OPENCODE_CONFIG_DIR: openCodeConfigDir,
+      XDG_STATE_HOME: join(dir, "xdg-state"),
+    };
+
+    // ctx.options 覆盖 stateDir 并为 *deepseek* 关闭 localCut
+    const host = new MockHost({
+      models: [dsModel, otherModel],
+      location: { directory: workspaceDir },
+      options: {
+        stateDir: customStateDir,
+        models: {
+          "*deepseek*": { localCut: false },
+        },
+      },
+    });
+    host.registerSession("ses_ds", {
+      model: makeSessionModel(dsModel.id, dsModel.providerID),
+      history: [userEntry("u1", "hi"), assistantEntry("a1", { text: "ok" })],
+    });
+    host.registerSession("ses_other", {
+      model: makeSessionModel(otherModel.id, otherModel.providerID),
+      history: [userEntry("u2", "hi"), assistantEntry("a2", { text: "ok" })],
+    });
+
+    const cleanup = await host.setup(createLiveCompactPlugin({ env }));
+
+    const dsStatusRaw = await host.runTool(
+      "live_compact_context",
+      { action: "status" },
+      toolCtx("ses_ds", "call_status_ds"),
+    );
+    const dsStatus = JSON.parse(dsStatusRaw.content);
+    assert.equal(dsStatus.effective.localCut, false);
+    assert.equal(dsStatus.effective.localCutKeepRounds, 2);
+    assert.equal(dsStatus.effective.stateDir, customStateDir);
+    assert.deepEqual(dsStatus.matchedPatterns, ["*deepseek*"]);
+    assert.ok(dsStatus.configSources.some((s) => s.type === "user-file"));
+    assert.ok(dsStatus.configSources.some((s) => s.type === "project-file"));
+    assert.ok(dsStatus.configSources.some((s) => s.type === "ctx.options"));
+
+    const otherStatusRaw = await host.runTool(
+      "live_compact_context",
+      { action: "status" },
+      toolCtx("ses_other", "call_status_other"),
+    );
+    const otherStatus = JSON.parse(otherStatusRaw.content);
+    assert.equal(otherStatus.effective.localCut, true);
+    assert.equal(otherStatus.effective.localCutKeepRounds, 2);
+    assert.deepEqual(otherStatus.matchedPatterns, []);
 
     await cleanup();
   });

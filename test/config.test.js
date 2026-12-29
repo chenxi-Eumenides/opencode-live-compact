@@ -19,8 +19,13 @@ import {
   DEFAULT_CONFIG,
   defaultConfigPath,
   defaultStateDir,
+  deriveConfigDirFromPluginUrl,
   loadConfig,
+  mergeRawConfigs,
+  projectConfigPath,
   resolveModelConfig,
+  resolveOpenCodeConfigDir,
+  resolveOpenCodeStateDir,
   stripJsonc,
 } from "../src/config.js";
 
@@ -82,57 +87,198 @@ describe("stripJsonc", () => {
   });
 });
 
-describe("默认路径与环境变量", () => {
-  test("defaultConfigPath 优先使用 OPENCODE_LIVE_COMPACT_CONFIG", () => {
-    const env = {
-      OPENCODE_LIVE_COMPACT_CONFIG: "/tmp/custom/live-compact.jsonc",
-      XDG_CONFIG_HOME: "/tmp/xdg-config",
-    };
-    assert.equal(defaultConfigPath(env), "/tmp/custom/live-compact.jsonc");
+describe("OpenCode 运行时路径与配置来源（不依赖自定义环境变量）", () => {
+  test("defaultConfigPath 优先使用 ctx.paths.config > OPENCODE_CONFIG_DIR > pluginUrl 反推 > XDG_CONFIG_HOME", () => {
+    assert.equal(
+      defaultConfigPath({
+        ctx: { paths: { config: "/tmp/ctx-config" } },
+        pluginUrl: "file:///tmp/plugin-root/plugins/opencode-live-compact.js",
+        env: { OPENCODE_CONFIG_DIR: "/tmp/host-config", XDG_CONFIG_HOME: "/tmp/xdg-config" },
+      }),
+      join("/tmp/ctx-config", "live-compact.jsonc"),
+    );
+
+    assert.equal(
+      defaultConfigPath({
+        pluginUrl: "file:///tmp/plugin-root/plugins/opencode-live-compact.js",
+        env: { OPENCODE_CONFIG_DIR: "/tmp/host-config", XDG_CONFIG_HOME: "/tmp/xdg-config" },
+      }),
+      join("/tmp/host-config", "live-compact.jsonc"),
+    );
+
+    assert.equal(
+      defaultConfigPath({
+        pluginUrl: "file:///tmp/custom-opencode/plugins/opencode-live-compact.js",
+        env: { XDG_CONFIG_HOME: "/tmp/xdg-config" },
+      }),
+      join("/tmp/custom-opencode", "live-compact.jsonc"),
+    );
+
+    assert.equal(
+      defaultConfigPath({
+        pluginUrl: "file:///tmp/custom-opencode/plugins/opencode-live-compact/index.js",
+        env: { XDG_CONFIG_HOME: "/tmp/xdg-config" },
+      }),
+      join("/tmp/custom-opencode", "live-compact.jsonc"),
+    );
+
+    // npm 缓存或源码仓库路径不误判为 OpenCode 配置目录
+    assert.equal(
+      deriveConfigDirFromPluginUrl("file:///home/u/.cache/opencode/npm/pkg/plugins/index.js"),
+      null,
+    );
+    assert.equal(
+      deriveConfigDirFromPluginUrl("file:///home/u/repo/opencode-live-compact/src/index.js"),
+      null,
+    );
   });
 
-  test("defaultConfigPath 回落到 XDG_CONFIG_HOME 与 homedir", () => {
+  test("defaultConfigPath 回落到 XDG_CONFIG_HOME/opencode 与 homedir，且忽略自定义 OPENCODE_LIVE_COMPACT_CONFIG", () => {
     assert.equal(
-      defaultConfigPath({ XDG_CONFIG_HOME: "/tmp/xdg-config" }),
+      defaultConfigPath({
+        OPENCODE_LIVE_COMPACT_CONFIG: "/tmp/ignored/live-compact.jsonc",
+        XDG_CONFIG_HOME: "/tmp/xdg-config",
+      }),
       join("/tmp/xdg-config", "opencode", "live-compact.jsonc"),
     );
     assert.equal(
       defaultConfigPath({}),
       join(homedir(), ".config", "opencode", "live-compact.jsonc"),
     );
-    // 空白值视为未设置
     assert.equal(
-      defaultConfigPath({ OPENCODE_LIVE_COMPACT_CONFIG: "  ", XDG_CONFIG_HOME: "/x" }),
-      join("/x", "opencode", "live-compact.jsonc"),
+      resolveOpenCodeConfigDir({ env: { OPENCODE_CONFIG_DIR: "  ", XDG_CONFIG_HOME: "/x" } }),
+      join("/x", "opencode"),
     );
   });
 
-  test("defaultStateDir 优先使用 OPENCODE_LIVE_COMPACT_STATE_DIR，其次 XDG_STATE_HOME", () => {
+  test("defaultStateDir 优先使用 ctx.paths.state/data > XDG_STATE_HOME/opencode，且忽略自定义 OPENCODE_LIVE_COMPACT_STATE_DIR", () => {
     assert.equal(
       defaultStateDir({
-        OPENCODE_LIVE_COMPACT_STATE_DIR: "/tmp/custom-state",
-        XDG_STATE_HOME: "/tmp/xdg-state",
+        ctx: { paths: { state: "/tmp/ctx-state" } },
+        env: { XDG_STATE_HOME: "/tmp/xdg-state" },
       }),
-      "/tmp/custom-state",
+      join("/tmp/ctx-state", "live-compact"),
     );
     assert.equal(
-      defaultStateDir({ XDG_STATE_HOME: "/tmp/xdg-state" }),
-      join("/tmp/xdg-state", "opencode-live-compact"),
+      defaultStateDir({
+        ctx: { paths: { data: "/tmp/ctx-data" } },
+        env: { XDG_STATE_HOME: "/tmp/xdg-state" },
+      }),
+      join("/tmp/ctx-data", "storage", "live-compact"),
+    );
+    assert.equal(
+      defaultStateDir({
+        OPENCODE_LIVE_COMPACT_STATE_DIR: "/tmp/ignored-custom-state",
+        XDG_STATE_HOME: "/tmp/xdg-state",
+      }),
+      join("/tmp/xdg-state", "opencode", "live-compact"),
     );
     assert.equal(
       defaultStateDir({}),
-      join(homedir(), ".local", "state", "opencode-live-compact"),
+      join(homedir(), ".local", "state", "opencode", "live-compact"),
+    );
+    assert.equal(
+      resolveOpenCodeStateDir({ env: { XDG_STATE_HOME: "/tmp/xdg-state" } }),
+      join("/tmp/xdg-state", "opencode"),
     );
   });
 
-  test("loadConfig 在未传 configPath 时读取 env 指定的配置文件", () => {
-    const dir = makeTempDir();
-    const path = writeConfig(dir, "env-config.jsonc", '{ "enabled": false, }');
-    const loaded = loadConfig({ env: { OPENCODE_LIVE_COMPACT_CONFIG: path } });
-    assert.equal(loaded.exists, true);
-    assert.equal(loaded.path, path);
-    assert.equal(loaded.config.enabled, false);
-    assert.deepEqual(loaded.warnings, []);
+  test("loadConfig 跟随 OPENCODE_CONFIG_DIR 与 ctx.options（含 models 合并与 configPath）", () => {
+    const cfgDir = makeTempDir();
+    const wsDir = makeTempDir();
+    const userPath = writeConfig(
+      cfgDir,
+      "live-compact.jsonc",
+      `{
+        "debug": false,
+        "localCutKeepRounds": 5,
+        "models": {
+          "*deepseek*": { "localCut": false },
+          "model-a": { "preset": "paper-v1", "debug": false },
+        },
+      }`,
+    );
+    const customPath = writeConfig(cfgDir, "alt.jsonc", '{ "localCutKeepRounds": 9 }');
+    assert.ok(existsSync(userPath));
+    assert.equal(projectConfigPath({ location: { directory: wsDir } }), join(wsDir, ".opencode", "live-compact.jsonc"));
+    assert.equal(projectConfigPath({}), null);
+
+    // 1. 跟随 OPENCODE_CONFIG_DIR
+    const fromHostDir = loadConfig({ env: { OPENCODE_CONFIG_DIR: cfgDir } });
+    assert.equal(fromHostDir.exists, true);
+    assert.equal(fromHostDir.path, userPath);
+    assert.equal(fromHostDir.config.localCutKeepRounds, 5);
+    assert.deepEqual(fromHostDir.warnings, []);
+
+    // 2. ctx.options 覆盖文件并按 pattern 合并 models
+    const merged = loadConfig({
+      env: { OPENCODE_CONFIG_DIR: cfgDir },
+      ctx: {
+        location: { directory: wsDir },
+        options: {
+          debug: true,
+          models: {
+            "model-a": { debug: true },
+            "model-b": { enabled: false },
+          },
+        },
+      },
+    });
+    assert.equal(merged.config.debug, true);
+    assert.equal(merged.config.localCutKeepRounds, 5);
+    assert.equal(merged.config.models["*deepseek*"].localCut, false);
+    assert.equal(merged.config.models["model-a"].preset, "paper-v1");
+    assert.equal(merged.config.models["model-a"].debug, true);
+    assert.equal(merged.config.models["model-b"].enabled, false);
+    assert.deepEqual(merged.warnings, []);
+
+    // 3. ctx.options.configPath 可指定相对路径（相对 OpenCode 配置目录）且不产生未知字段告警
+    const fromAlt = loadConfig({
+      env: { OPENCODE_CONFIG_DIR: cfgDir },
+      ctx: { options: { configPath: "alt.jsonc", debug: true } },
+    });
+    assert.equal(fromAlt.path, customPath);
+    assert.equal(fromAlt.config.localCutKeepRounds, 9);
+    assert.equal(fromAlt.config.debug, true);
+    assert.deepEqual(fromAlt.warnings, []);
+    assert.deepEqual(
+      mergeRawConfigs({ a: 1, models: { x: { debug: false } } }, { b: 2, models: { x: { localCut: false } } }),
+      { a: 1, b: 2, models: { x: { debug: false, localCut: false } } },
+    );
+  });
+
+  test("*deepseek* 规则仅关闭 DeepSeek 模型 L2 小切，不影响其他模型", () => {
+    const config = {
+      ...cloneDefaults(),
+      localCut: true,
+      models: {
+        "*deepseek*": { localCut: false },
+      },
+    };
+
+    for (const ref of [
+      { providerID: "magpie", id: "opencode-go/deepseek-v4.1-flash", variant: "high" },
+      { providerID: "magpie", id: "opencode-go/deepseek-v4.1-flash", variant: "low" },
+      { providerID: "magpie", id: "deepseek/deepseek-v4-flash" },
+      { providerID: "deepseek", id: "deepseek-v4-flash" },
+      "magpie/opencode-go/deepseek-v4.1-flash#max",
+    ]) {
+      const resolved = resolveModelConfig(config, ref);
+      assert.equal(resolved.effective.localCut, false, `预期 ${JSON.stringify(ref)} 关闭 L2`);
+      assert.equal(resolved.effective.ingressOffload, true);
+      assert.equal(resolved.effective.stageFold, true);
+      assert.deepEqual(resolved.matchedPatterns, ["*deepseek*"]);
+    }
+
+    for (const ref of [
+      { providerID: "magpie", id: "agy-cli/gemini-4-neon", variant: "high" },
+      { providerID: "magpie", id: "codex/gpt-6.3-astra" },
+      "gateway/claude-sonnet-4",
+    ]) {
+      const resolved = resolveModelConfig(config, ref);
+      assert.equal(resolved.effective.localCut, true, `预期 ${JSON.stringify(ref)} 保持开启 L2`);
+      assert.deepEqual(resolved.matchedPatterns, []);
+    }
   });
 });
 
@@ -714,15 +860,15 @@ describe("resolveModelConfig：模型标识解析与覆盖优先级", () => {
     assert.deepEqual(baseline.effective.ingressExcludedTools, ["base_tool"]);
   });
 
-  test("effective.stateDir：null 时解析为环境默认路径，显式配置优先", () => {
+  test("effective.stateDir：null 时解析为 OpenCode 默认状态目录，显式配置优先", () => {
     const defaultConfig = cloneDefaults();
-    const fromEnv = resolveModelConfig(
+    const fromCtx = resolveModelConfig(
       defaultConfig,
       "gateway/qwen3-coder",
       {},
-      { OPENCODE_LIVE_COMPACT_STATE_DIR: "/tmp/env-state" },
+      { ctx: { paths: { state: "/tmp/ctx-state" } }, env: { XDG_STATE_HOME: "/tmp/xdg-state" } },
     );
-    assert.equal(fromEnv.effective.stateDir, "/tmp/env-state");
+    assert.equal(fromCtx.effective.stateDir, join("/tmp/ctx-state", "live-compact"));
 
     const fromXdg = resolveModelConfig(
       defaultConfig,
@@ -732,14 +878,14 @@ describe("resolveModelConfig：模型标识解析与覆盖优先级", () => {
     );
     assert.equal(
       fromXdg.effective.stateDir,
-      join("/tmp/xdg-state", "opencode-live-compact"),
+      join("/tmp/xdg-state", "opencode", "live-compact"),
     );
 
     const configured = resolveModelConfig(
       { ...cloneDefaults(), stateDir: "/tmp/explicit-state" },
       "gateway/qwen3-coder",
       {},
-      { OPENCODE_LIVE_COMPACT_STATE_DIR: "/tmp/env-state" },
+      { ctx: { paths: { state: "/tmp/ctx-state" } } },
     );
     assert.equal(configured.effective.stateDir, "/tmp/explicit-state");
 
@@ -748,7 +894,7 @@ describe("resolveModelConfig：模型标识解析与覆盖优先级", () => {
       "qwen3-coder": { stateDir: "/tmp/model-state" },
     });
     const perModel = resolveModelConfig(loaded.config, "gateway/qwen3-coder", {}, {
-      OPENCODE_LIVE_COMPACT_STATE_DIR: "/tmp/env-state",
+      XDG_STATE_HOME: "/tmp/xdg-state",
     });
     assert.equal(perModel.effective.stateDir, "/tmp/model-state");
   });

@@ -36,21 +36,13 @@ export function isPersisted(manager) {
 // Shadow 根目录解析：
 // - config.shadowDir 优先；
 // - config.stateDir 生成 <stateDir>/shadow；
-// - 环境变量 OPENCODE_LIVE_COMPACT_SHADOW 覆盖；
-// - 默认 <defaultStateDir()>/shadow。
-// 兼容直接传入 env 对象（如 process.env）。
-export function shadowRoot(configOrEnv = process.env) {
-  const input = configOrEnv && typeof configOrEnv === "object" ? configOrEnv : {};
+// - 默认 <defaultStateDir(ctx/env)>/shadow。
+// 不读取自定义插件环境变量。
+export function shadowRoot(configOrContext = {}) {
+  const input = configOrContext && typeof configOrContext === "object" ? configOrContext : {};
   if (typeof input.shadowDir === "string" && input.shadowDir) return input.shadowDir;
-  const hasOptionKeys = "stateDir" in input || "env" in input;
-  const env = input.env && typeof input.env === "object" ? input.env
-    : hasOptionKeys ? process.env
-      : input;
   if (typeof input.stateDir === "string" && input.stateDir) return join(input.stateDir, "shadow");
-  if (typeof env.OPENCODE_LIVE_COMPACT_SHADOW === "string" && env.OPENCODE_LIVE_COMPACT_SHADOW) {
-    return env.OPENCODE_LIVE_COMPACT_SHADOW;
-  }
-  return join(defaultStateDir(env), "shadow");
+  return join(defaultStateDir(input), "shadow");
 }
 
 export function sha256(value) {

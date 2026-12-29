@@ -69,12 +69,12 @@ function makeTempDir() {
 
 // 让各模块的遥测日志（如 rememberOriginal 失败日志）落在临时目录内，避免污染真实状态目录。
 const telemetryStateDir = makeTempDir();
-const previousStateDirEnv = process.env.OPENCODE_LIVE_COMPACT_STATE_DIR;
-process.env.OPENCODE_LIVE_COMPACT_STATE_DIR = telemetryStateDir;
+const previousXdgStateHome = process.env.XDG_STATE_HOME;
+process.env.XDG_STATE_HOME = telemetryStateDir;
 
 after(() => {
-  if (previousStateDirEnv === undefined) delete process.env.OPENCODE_LIVE_COMPACT_STATE_DIR;
-  else process.env.OPENCODE_LIVE_COMPACT_STATE_DIR = previousStateDirEnv;
+  if (previousXdgStateHome === undefined) delete process.env.XDG_STATE_HOME;
+  else process.env.XDG_STATE_HOME = previousXdgStateHome;
   for (const dir of tempDirs) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -89,8 +89,7 @@ function assertClose(actual, expected, epsilon = 1e-9) {
 
 function tempEnv(extra = {}) {
   return {
-    OPENCODE_LIVE_COMPACT_STATE_DIR: join(telemetryStateDir, "env-state"),
-    OPENCODE_LIVE_COMPACT_LOG: join(telemetryStateDir, "env-events.jsonl"),
+    XDG_STATE_HOME: join(telemetryStateDir, "xdg-state"),
     ...extra,
   };
 }
@@ -371,12 +370,16 @@ describe("penro-route: appendOnlyReason 签名推理护栏", () => {
 // ===========================================================================
 
 describe("shadow + recall: 归档持久化与召回", () => {
-  test("shadowRoot 解析 shadowDir > stateDir > env > 默认", () => {
+  test("shadowRoot 解析 shadowDir > stateDir > ctx.paths > OpenCode 默认状态目录（忽略自定义 env）", () => {
     assert.equal(shadowRoot({ shadowDir: "/tmp/explicit-shadow" }), "/tmp/explicit-shadow");
     assert.equal(shadowRoot({ stateDir: "/tmp/state-dir" }), join("/tmp/state-dir", "shadow"));
     assert.equal(
-      shadowRoot({ env: { OPENCODE_LIVE_COMPACT_SHADOW: "/tmp/env-shadow" } }),
-      "/tmp/env-shadow",
+      shadowRoot({ ctx: { paths: { state: "/tmp/ctx-state" } } }),
+      join("/tmp/ctx-state", "live-compact", "shadow"),
+    );
+    assert.equal(
+      shadowRoot({ env: { OPENCODE_LIVE_COMPACT_SHADOW: "/tmp/ignored", XDG_STATE_HOME: "/tmp/xdg-state" } }),
+      join("/tmp/xdg-state", "opencode", "live-compact", "shadow"),
     );
   });
 

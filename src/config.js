@@ -8,7 +8,8 @@
 
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // ---------------------------------------------------------------------------
 // 默认配置
@@ -66,29 +67,126 @@ export function cloneDefaults() {
 }
 
 // ---------------------------------------------------------------------------
-// 路径解析
+// OpenCode 运行时路径解析（不定义/依赖自定义插件环境变量）
 // ---------------------------------------------------------------------------
 
-function nonEmptyEnv(value) {
-  return typeof value === "string" && value.trim() !== "" ? value : null;
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 }
 
-/** 默认配置文件路径：OPENCODE_LIVE_COMPACT_CONFIG 优先，否则遵循 XDG 配置目录规范。 */
-export function defaultConfigPath(env = process.env) {
-  const explicit = nonEmptyEnv(env?.OPENCODE_LIVE_COMPACT_CONFIG);
-  if (explicit) return explicit;
-  const xdgConfigHome = nonEmptyEnv(env?.XDG_CONFIG_HOME);
+function normalizePathContext(input) {
+  if (!input || typeof input !== "object") return { env: process.env };
+  if ("ctx" in input || "pluginUrl" in input || "env" in input) {
+    return {
+      ctx: input.ctx ?? null,
+      pluginUrl: input.pluginUrl ?? null,
+      env: input.env ?? process.env,
+    };
+  }
+  // 兼容直接传入 OpenCode ctx（含 location/options/paths/app）或标准 env 对象
+  if (
+    "location" in input ||
+    "options" in input ||
+    "paths" in input ||
+    "app" in input ||
+    "storage" in input
+  ) {
+    return { ctx: input, pluginUrl: null, env: process.env };
+  }
+  return { ctx: null, pluginUrl: null, env: input };
+}
+
+/**
+ * 从插件模块自身路径反推 OpenCode 配置目录。
+ * 当插件位于 `<configDir>/plugins/<file>`、`<configDir>/plugin/<file>`
+ * 或 `<configDir>/plugins/<pkg>/<file>`（且不在 node_modules / .cache 下）时，
+ * 直接返回 `<configDir>`，从而自然跟随 OpenCode 实际加载目录。
+ */
+export function deriveConfigDirFromPluginUrl(pluginUrl) {
+  if (typeof pluginUrl !== "string" || !pluginUrl.trim()) return null;
+  let filePath;
+  try {
+    filePath = pluginUrl.startsWith("file://") ? fileURLToPath(pluginUrl) : resolve(pluginUrl);
+  } catch {
+    return null;
+  }
+
+  const parent = dirname(filePath);
+  const grandParent = dirname(parent);
+  let candidate = null;
+  if (basename(parent) === "plugins" || basename(parent) === "plugin") {
+    candidate = grandParent;
+  } else if (basename(grandParent) === "plugins" || basename(grandParent) === "plugin") {
+    candidate = dirname(grandParent);
+  }
+  if (!candidate || candidate === dirname(candidate)) return null;
+
+  const segments = candidate.split(/[\\/]+/).filter(Boolean);
+  if (segments.includes("node_modules") || segments.includes(".cache")) return null;
+  return candidate;
+}
+
+/**
+ * 解析 OpenCode 配置目录：
+ * 1. OpenCode ctx 提供的路径字段（若宿主版本暴露）
+ * 2. OpenCode 宿主标准配置目录环境变量 OPENCODE_CONFIG_DIR
+ * 3. 从当前插件路径（plugins/ 目录）反推所属配置目录
+ * 4. 与 OpenCode Global.Path.config 一致的标准 XDG 配置目录（$XDG_CONFIG_HOME/opencode 或 ~/.config/opencode）
+ */
+export function resolveOpenCodeConfigDir(contextOrEnv = {}) {
+  const { ctx, pluginUrl, env } = normalizePathContext(contextOrEnv);
+  const fromCtx =
+    nonEmptyString(ctx?.paths?.config) ||
+    nonEmptyString(ctx?.config?.dir) ||
+    nonEmptyString(ctx?.app?.paths?.config);
+  if (fromCtx) return fromCtx;
+
+  const fromHostEnv = nonEmptyString(env?.OPENCODE_CONFIG_DIR);
+  if (fromHostEnv) return fromHostEnv;
+
+  const fromPlugin = deriveConfigDirFromPluginUrl(pluginUrl);
+  if (fromPlugin) return fromPlugin;
+
+  const xdgConfigHome = nonEmptyString(env?.XDG_CONFIG_HOME);
   const base = xdgConfigHome || join(homedir(), ".config");
-  return join(base, "opencode", "live-compact.jsonc");
+  return join(base, "opencode");
 }
 
-/** 默认状态目录：OPENCODE_LIVE_COMPACT_STATE_DIR 优先，否则遵循 XDG 状态目录规范。 */
-export function defaultStateDir(env = process.env) {
-  const explicit = nonEmptyEnv(env?.OPENCODE_LIVE_COMPACT_STATE_DIR);
-  if (explicit) return explicit;
-  const xdgStateHome = nonEmptyEnv(env?.XDG_STATE_HOME);
+/**
+ * 解析 OpenCode 状态目录：
+ * 1. OpenCode ctx 提供的状态/数据目录（若宿主版本暴露）
+ * 2. 与 OpenCode Global.Path.state 一致的标准 XDG 状态目录（$XDG_STATE_HOME/opencode 或 ~/.local/state/opencode）
+ */
+export function resolveOpenCodeStateDir(contextOrEnv = {}) {
+  const { ctx, env } = normalizePathContext(contextOrEnv);
+  const fromCtxState =
+    nonEmptyString(ctx?.paths?.state) || nonEmptyString(ctx?.app?.paths?.state);
+  if (fromCtxState) return fromCtxState;
+
+  const fromCtxData =
+    nonEmptyString(ctx?.paths?.data) || nonEmptyString(ctx?.app?.paths?.data);
+  if (fromCtxData) return join(fromCtxData, "storage");
+
+  const xdgStateHome = nonEmptyString(env?.XDG_STATE_HOME);
   const base = xdgStateHome || join(homedir(), ".local", "state");
-  return join(base, "opencode-live-compact");
+  return join(base, "opencode");
+}
+
+/** 默认配置文件路径：<OpenCode 配置目录>/live-compact.jsonc。 */
+export function defaultConfigPath(contextOrEnv = {}) {
+  return join(resolveOpenCodeConfigDir(contextOrEnv), "live-compact.jsonc");
+}
+
+/** 工作区/项目级配置文件路径：<ctx.location.directory>/.opencode/live-compact.jsonc。 */
+export function projectConfigPath(ctx) {
+  const dir = nonEmptyString(ctx?.location?.directory);
+  if (!dir) return null;
+  return join(resolve(dir), ".opencode", "live-compact.jsonc");
+}
+
+/** 默认状态目录：<OpenCode 状态目录>/live-compact。 */
+export function defaultStateDir(contextOrEnv = {}) {
+  return join(resolveOpenCodeStateDir(contextOrEnv), "live-compact");
 }
 
 // ---------------------------------------------------------------------------
@@ -543,25 +641,17 @@ function logError(logger, message, error) {
   process.stderr.write(`[opencode-live-compact] ${message}\n`);
 }
 
-/**
- * 加载配置文件。
- * - 文件不存在：返回默认配置，exists=false，mtimeMs=0，不创建文件。
- * - 解析/校验失败：显式记录错误，返回默认配置 + error + warnings。
- * - 解析成功：按字段校验，非法字段记入 warnings 并回落默认值。
- */
-export function loadConfig({ configPath, env = process.env, logger } = {}) {
-  const path = configPath || defaultConfigPath(env);
-
+function readJsoncConfigFile(path, logger) {
   let stat;
   try {
     stat = statSync(path);
   } catch (err) {
     if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
       return {
-        config: cloneDefaults(),
-        path,
         exists: false,
         mtimeMs: 0,
+        size: 0,
+        raw: null,
         warnings: [],
       };
     }
@@ -570,10 +660,10 @@ export function loadConfig({ configPath, env = process.env, logger } = {}) {
     error.cause = err;
     logError(logger, message, error);
     return {
-      config: cloneDefaults(),
-      path,
       exists: false,
       mtimeMs: 0,
+      size: 0,
+      raw: null,
       error,
       warnings: [message],
     };
@@ -584,10 +674,10 @@ export function loadConfig({ configPath, env = process.env, logger } = {}) {
     const error = new Error(message);
     logError(logger, message, error);
     return {
-      config: cloneDefaults(),
-      path,
       exists: false,
       mtimeMs: 0,
+      size: 0,
+      raw: null,
       error,
       warnings: [message],
     };
@@ -602,10 +692,10 @@ export function loadConfig({ configPath, env = process.env, logger } = {}) {
     error.cause = err;
     logError(logger, message, error);
     return {
-      config: cloneDefaults(),
-      path,
       exists: true,
       mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      raw: null,
       error,
       warnings: [message],
     };
@@ -620,10 +710,10 @@ export function loadConfig({ configPath, env = process.env, logger } = {}) {
     error.cause = err;
     logError(logger, message, error);
     return {
-      config: cloneDefaults(),
-      path,
       exists: true,
       mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      raw: null,
       error,
       warnings: [message],
     };
@@ -634,65 +724,259 @@ export function loadConfig({ configPath, env = process.env, logger } = {}) {
     const error = new Error(message);
     logError(logger, message, error);
     return {
-      config: cloneDefaults(),
-      path,
       exists: true,
       mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      raw: null,
       error,
       warnings: [message],
     };
   }
 
-  const { config, warnings } = normalizeRawConfig(raw);
   return {
-    config,
-    path,
     exists: true,
     mtimeMs: stat.mtimeMs,
-    warnings,
+    size: stat.size,
+    raw,
+    warnings: [],
   };
 }
 
 /**
- * 基于 mtimeMs 的轻量热重载加载器。
- * 每次 get() 检查文件 stat：mtimeMs（辅以 size 兜底同毫秒写入）变化时重新加载；
- * 文件被删除时回落到默认配置。
+ * 合并多层原始配置对象（低优先级 → 高优先级）。
+ * - 标量/数组字段：高层覆盖低层；
+ * - models 映射：按匹配键合并，相同键内的字段做浅合并，避免高层 options 清空配置文件中的其他模型规则。
  */
-export function createConfigLoader({ configPath, env = process.env, logger } = {}) {
-  const path = configPath || defaultConfigPath(env);
+export function mergeRawConfigs(...layers) {
+  const merged = {};
+  let mergedModels = null;
+
+  for (const layer of layers) {
+    if (!isPlainObject(layer)) continue;
+    for (const [key, value] of Object.entries(layer)) {
+      if (value === undefined) continue;
+      if (key === "models") {
+        if (isPlainObject(value)) {
+          if (!mergedModels) mergedModels = {};
+          for (const [pattern, override] of Object.entries(value)) {
+            if (isPlainObject(override) && isPlainObject(mergedModels[pattern])) {
+              mergedModels[pattern] = { ...mergedModels[pattern], ...override };
+            } else {
+              mergedModels[pattern] = structuredClone(override);
+            }
+          }
+        } else {
+          // 保留非法 models 类型，交给 normalizeRawConfig 产生明确告警
+          merged.models = structuredClone(value);
+          mergedModels = null;
+        }
+        continue;
+      }
+      merged[key] = structuredClone(value);
+    }
+  }
+
+  if (mergedModels) {
+    merged.models = mergedModels;
+  }
+  return merged;
+}
+
+function extractHostOptions(hostOptions, ctx) {
+  const candidate = hostOptions !== undefined ? hostOptions : ctx?.options;
+  if (!isPlainObject(candidate)) return { configPath: null, raw: null };
+  const keys = Object.keys(candidate);
+  if (keys.length === 0) return { configPath: null, raw: null };
+  const explicitPath = nonEmptyString(candidate.configPath);
+  const rest = {};
+  for (const [key, value] of Object.entries(candidate)) {
+    if (key === "configPath") continue;
+    rest[key] = value;
+  }
+  return {
+    configPath: explicitPath,
+    raw: Object.keys(rest).length > 0 ? rest : null,
+  };
+}
+
+function resolveConfigPaths({ configPath, projectConfigPath: explicitProjectPath, hostOptions, ctx, pluginUrl, env }) {
+  const pathCtx = { ctx, pluginUrl, env };
+  const openCodeConfigDir = resolveOpenCodeConfigDir(pathCtx);
+  const extracted = extractHostOptions(hostOptions, ctx);
+
+  let primaryPath = nonEmptyString(configPath);
+  if (!primaryPath && extracted.configPath) {
+    primaryPath = isAbsolute(extracted.configPath)
+      ? extracted.configPath
+      : resolve(openCodeConfigDir, extracted.configPath);
+  }
+  if (!primaryPath) {
+    primaryPath = defaultConfigPath(pathCtx);
+  }
+
+  let secondaryPath =
+    explicitProjectPath !== undefined
+      ? nonEmptyString(explicitProjectPath)
+      : projectConfigPath(ctx);
+  if (secondaryPath && resolve(secondaryPath) === resolve(primaryPath)) {
+    secondaryPath = null;
+  }
+
+  return {
+    path: primaryPath,
+    projectPath: secondaryPath,
+    hostRaw: extracted.raw,
+  };
+}
+
+/**
+ * 加载配置（按低 → 高优先级合并）：
+ *   内置默认 < OpenCode 配置目录 live-compact.jsonc < 工作区 .opencode/live-compact.jsonc < ctx.options
+ * - 配置文件不存在时返回默认配置（叠加 ctx.options），绝不自动创建文件。
+ * - 解析/校验失败时显式记录错误，返回安全配置 + error + warnings。
+ */
+export function loadConfig({
+  configPath,
+  projectConfigPath: explicitProjectPath,
+  hostOptions,
+  ctx,
+  pluginUrl,
+  env = process.env,
+  logger,
+} = {}) {
+  const { path, projectPath, hostRaw } = resolveConfigPaths({
+    configPath,
+    projectConfigPath: explicitProjectPath,
+    hostOptions,
+    ctx,
+    pluginUrl,
+    env,
+  });
+
+  const userLoaded = readJsoncConfigFile(path, logger);
+  const projectLoaded = projectPath ? readJsoncConfigFile(projectPath, logger) : null;
+
+  const warnings = [
+    ...userLoaded.warnings,
+    ...(projectLoaded?.warnings ?? []),
+  ];
+  const error = userLoaded.error ?? projectLoaded?.error;
+  const sources = [];
+  const layers = [];
+
+  if (userLoaded.raw) {
+    layers.push(userLoaded.raw);
+    sources.push({ type: "user-file", path });
+  }
+  if (projectLoaded?.raw) {
+    layers.push(projectLoaded.raw);
+    sources.push({ type: "project-file", path: projectPath });
+  }
+  if (hostRaw) {
+    layers.push(hostRaw);
+    sources.push({ type: "ctx.options" });
+  }
+
+  const mtimeMs = Math.max(userLoaded.mtimeMs || 0, projectLoaded?.mtimeMs || 0);
+  const exists = Boolean(userLoaded.exists || projectLoaded?.exists);
+
+  if (layers.length === 0) {
+    return {
+      config: cloneDefaults(),
+      path,
+      ...(projectPath ? { projectPath } : {}),
+      exists,
+      mtimeMs,
+      ...(error ? { error } : {}),
+      warnings,
+      sources,
+    };
+  }
+
+  const mergedRaw = mergeRawConfigs(...layers);
+  const normalized = normalizeRawConfig(mergedRaw);
+  return {
+    config: normalized.config,
+    path,
+    ...(projectPath ? { projectPath } : {}),
+    exists,
+    mtimeMs,
+    ...(error ? { error } : {}),
+    warnings: [...warnings, ...normalized.warnings],
+    sources,
+  };
+}
+
+function statSignature(filePath) {
+  if (!filePath) return "none";
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return "not-file";
+    return `file:${st.mtimeMs}:${st.size}`;
+  } catch (err) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) return "missing";
+    return `err:${err?.code ?? "unknown"}`;
+  }
+}
+
+/**
+ * 基于 mtimeMs 的轻量热重载加载器。
+ * 每次 get() 检查用户级与项目级配置文件 stat：mtimeMs / size 变化时重新加载并与 ctx.options 合并；
+ * 文件被删除时回落到默认配置（仍保留 ctx.options）。
+ */
+export function createConfigLoader({
+  configPath,
+  projectConfigPath: explicitProjectPath,
+  hostOptions,
+  ctx,
+  pluginUrl,
+  env = process.env,
+  logger,
+} = {}) {
+  const { path, projectPath } = resolveConfigPaths({
+    configPath,
+    projectConfigPath: explicitProjectPath,
+    hostOptions,
+    ctx,
+    pluginUrl,
+    env,
+  });
   let cached = null;
-  let cachedStamp = null;
+  let cachedSignature = null;
+
+  function computeSignature() {
+    return `${statSignature(path)}|${statSignature(projectPath)}`;
+  }
 
   function get() {
-    let stat = null;
-    try {
-      stat = statSync(path);
-    } catch (err) {
-      cached = null;
-      cachedStamp = null;
-      // 交给 loadConfig 统一处理 ENOENT 与其他错误的日志
-      return loadConfig({ configPath: path, env, logger });
-    }
-
-    if (
-      stat.isFile() &&
-      cached &&
-      cachedStamp &&
-      cachedStamp.mtimeMs === stat.mtimeMs &&
-      cachedStamp.size === stat.size
-    ) {
+    const sig = computeSignature();
+    if (cached && cachedSignature === sig) {
       return cached;
     }
 
-    const loaded = loadConfig({ configPath: path, env, logger });
-    cached = loaded;
-    cachedStamp = loaded.exists ? { mtimeMs: stat.mtimeMs, size: stat.size } : null;
+    const loaded = loadConfig({
+      configPath: path,
+      projectConfigPath: projectPath,
+      hostOptions,
+      ctx,
+      pluginUrl,
+      env,
+      logger,
+    });
+    // 出现非 ENOENT 读取异常时不缓存失败态，便于修复权限/文件后立即生效
+    if (loaded.error) {
+      cached = null;
+      cachedSignature = null;
+    } else {
+      cached = loaded;
+      cachedSignature = sig;
+    }
     return loaded;
   }
 
   function reload() {
     cached = null;
-    cachedStamp = null;
+    cachedSignature = null;
     return get();
   }
 
@@ -701,6 +985,9 @@ export function createConfigLoader({ configPath, env = process.env, logger } = {
     reload,
     get path() {
       return path;
+    },
+    get projectPath() {
+      return projectPath;
     },
   };
 }
@@ -802,13 +1089,13 @@ function applyOverride(effective, override) {
  * @param {object} config 已加载的配置（loadConfig(...).config 或等价对象）
  * @param {object|string} modelRef 模型引用
  * @param {object} [sessionOverrides] 运行时覆盖（如 /live-compact 命令设置；可含 frozen）
- * @param {NodeJS.ProcessEnv} [env] 用于解析 stateDir 的环境变量
+ * @param {object} [stateDirContext] 用于解析默认 stateDir 的 OpenCode 运行时上下文或标准环境（{ ctx, env }）
  */
 export function resolveModelConfig(
   config,
   modelRef,
   sessionOverrides = {},
-  env = process.env,
+  stateDirContext = process.env,
 ) {
   // 防御性再规范化：允许调用方传入部分配置或未清洗的 models
   const { config: base } = normalizeRawConfig(config);
@@ -897,9 +1184,9 @@ export function resolveModelConfig(
     }
   }
 
-  // stateDir：null/未设置时解析为具体路径
+  // stateDir：null/未设置时解析为 OpenCode 状态目录下的 live-compact
   if (effective.stateDir === null || effective.stateDir === undefined || effective.stateDir === "") {
-    effective.stateDir = defaultStateDir(env);
+    effective.stateDir = defaultStateDir(stateDirContext);
   }
 
   return {

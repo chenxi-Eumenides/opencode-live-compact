@@ -1,10 +1,12 @@
 // =============================================================================
 // opencode-live-compact 示例配置文件（JSONC）
 //
-// 复制到默认路径后按需修改：
-//   ~/.config/opencode/live-compact.jsonc
-// 或通过环境变量指定：
-//   OPENCODE_LIVE_COMPACT_CONFIG=/path/to/config.jsonc
+// 配置来源（按低 → 高优先级自动合并，不依赖自定义环境变量）：
+//   1. 内置默认配置
+//   2. <OpenCode 配置目录>/live-compact.jsonc
+//      （目录跟随 OPENCODE_CONFIG_DIR / 插件所在 plugins/ 上级目录 / $XDG_CONFIG_HOME/opencode）
+//   3. <当前工作区>/.opencode/live-compact.jsonc（项目级覆盖）
+//   4. OpenCode opencode.jsonc 中 plugins 项传入的 ctx.options（支持 options.configPath）
 //
 // 说明：
 // - 支持 // 行注释、/* *\/ 块注释与尾随逗号；字符串内的 //、/* 不会被误切。
@@ -106,9 +108,9 @@
   // ---------------------------------------------------------------------------
   // 存储与日志
   // ---------------------------------------------------------------------------
-  // 状态目录：null 表示使用默认目录
-  // 默认优先级：OPENCODE_LIVE_COMPACT_STATE_DIR > $XDG_STATE_HOME/opencode-live-compact
-  //            > ~/.local/state/opencode-live-compact
+  // 状态目录：null 表示跟随 OpenCode 状态目录
+  // 默认优先级：ctx.paths.state > $XDG_STATE_HOME/opencode/live-compact
+  //            > ~/.local/state/opencode/live-compact
   "stateDir": null,
 
   // 影子归档总量上限（正数，单位 MB）：超出后按 LRU 清理

@@ -408,10 +408,13 @@ export function createLiveCompactPlugin(options = {}) {
     id: PLUGIN_ID,
 
     async setup(ctx) {
+      const runtimeContext = { ctx, pluginUrl: import.meta.url, env };
+      let baseTelemetry = { ctx, env };
+
       const configLogger = (message, error) => {
         logEvent(
           { event: "config_error", message, error: error?.message ?? null },
-          { env },
+          baseTelemetry,
         );
         process.stderr.write(
           `[opencode-live-compact] ${message}${error?.message ? `: ${error.message}` : ""}\n`,
@@ -419,6 +422,8 @@ export function createLiveCompactPlugin(options = {}) {
       };
       const configLoader = createConfigLoader({
         configPath: explicitConfigPath,
+        ctx,
+        pluginUrl: import.meta.url,
         env,
         logger: configLogger,
       });
@@ -426,8 +431,13 @@ export function createLiveCompactPlugin(options = {}) {
       const sharedRuntime = getSharedRuntime();
       const instanceId = sharedRuntime.nextInstanceSeq++;
       const hostLocation = normalizeLocationRef(ctx?.location);
-      const initialPoolDir = resolveModelConfig(configLoader.get().config, "", {}, env).effective
-        .stateDir;
+      const initialPoolDir = resolveModelConfig(
+        configLoader.get().config,
+        "",
+        {},
+        runtimeContext,
+      ).effective.stateDir;
+      baseTelemetry = { ctx, env, stateDir: initialPoolDir };
       const pool = acquireStatePool(initialPoolDir, instanceId);
       const sessions = pool.sessions;
       const pins = pool.pins;
@@ -480,14 +490,14 @@ export function createLiveCompactPlugin(options = {}) {
       }
 
       function telemetryOf(effective) {
-        const out = { env };
+        const out = { ...baseTelemetry };
         if (effective?.stateDir) out.stateDir = effective.stateDir;
         if (Number.isFinite(effective?.logMaxKb)) out.logMaxKb = effective.logMaxKb;
         if (effective?.debug === true) out.debug = true;
         return out;
       }
 
-      function logError(message, error, telemetry = { env }) {
+      function logError(message, error, telemetry = baseTelemetry) {
         const detail = {
           event: "plugin_error",
           message,
@@ -500,7 +510,7 @@ export function createLiveCompactPlugin(options = {}) {
         );
       }
 
-      function logDebug(event, telemetry = { env }) {
+      function logDebug(event, telemetry = baseTelemetry) {
         logEvent(event, telemetry);
       }
 
@@ -509,7 +519,10 @@ export function createLiveCompactPlugin(options = {}) {
         const signature = `${loaded.path}:${loaded.mtimeMs}:${loaded.warnings.length}:${loaded.warnings[0]}`;
         if (signature === lastWarningSignature) return;
         lastWarningSignature = signature;
-        logEvent({ event: "config_warnings", path: loaded.path, warnings: loaded.warnings }, { env });
+        logEvent(
+          { event: "config_warnings", path: loaded.path, warnings: loaded.warnings },
+          baseTelemetry,
+        );
       }
 
       // -----------------------------------------------------------------------
@@ -548,13 +561,13 @@ export function createLiveCompactPlugin(options = {}) {
             else {
               logEvent(
                 { event: "model_catalog", result: "unexpected_shape", rawType: typeof raw },
-                { env },
+                baseTelemetry,
               );
             }
             lastFetch = Date.now();
           } catch (error) {
             lastFetch = Date.now();
-            logError("ctx.model.list() 调用失败", error, { env });
+            logError("ctx.model.list() 调用失败", error, baseTelemetry);
           }
         };
 
@@ -572,7 +585,7 @@ export function createLiveCompactPlugin(options = {}) {
               if (retry) return retry;
               logEvent(
                 { event: "model_catalog", result: "miss", modelKey: modelRefKey(ref) },
-                { env },
+                baseTelemetry,
               );
             }
             return undefined;
@@ -591,7 +604,7 @@ export function createLiveCompactPlugin(options = {}) {
           const ref = normalizeModelRef(session?.model ?? session?.modelRef ?? null);
           return ref;
         } catch (error) {
-          logError("ctx.session.get() 读取模型失败", error, { env });
+          logError("ctx.session.get() 读取模型失败", error, baseTelemetry);
           return null;
         }
       }
@@ -609,7 +622,7 @@ export function createLiveCompactPlugin(options = {}) {
           subagentCache.set(sessionID, hasParent);
           return hasParent;
         } catch (error) {
-          logError("ctx.session.get() 检查子代理失败", error, { env });
+          logError("ctx.session.get() 检查子代理失败", error, baseTelemetry);
           return false;
         }
       }
@@ -628,7 +641,7 @@ export function createLiveCompactPlugin(options = {}) {
           loaded.config,
           ref ?? "",
           entry.state.sessionOverrides ?? {},
-          env,
+          runtimeContext,
         );
         entry.effective = resolved.effective;
         entry.matchedPatterns = resolved.matchedPatterns;
@@ -676,10 +689,11 @@ export function createLiveCompactPlugin(options = {}) {
           loaded.config,
           normalizeModelRef(modelRef) ?? "",
           {},
-          env,
+          runtimeContext,
         );
         const stateDir = initial.effective.stateDir;
         const state = loadSessionState(sessionID, stateDir, {
+          ctx,
           env,
           debug: initial.effective.debug === true,
           stateDir,
@@ -717,6 +731,7 @@ export function createLiveCompactPlugin(options = {}) {
         const stateDir = resolvedEffective.stateDir ?? entry.stateDir;
         entry.stateDir = stateDir;
         saveSessionState(entry.state, stateDir, {
+          ctx,
           env,
           debug: resolvedEffective.debug === true,
           stateDir,
@@ -773,6 +788,7 @@ export function createLiveCompactPlugin(options = {}) {
           sessionId: sessionID,
           model: modelRef ?? state.lastModelRef ?? null,
           matchedPatterns: matchedPatterns ?? [],
+          configSources: Array.isArray(entry.loaded?.sources) ? entry.loaded.sources : [],
           preset: effective.preset ?? controller?.settings?.preset ?? null,
           lambda: controller?.policy?.settings?.lambda ?? controller?.tier?.lambda ?? null,
           blocked: blocked ?? null,
@@ -815,7 +831,7 @@ export function createLiveCompactPlugin(options = {}) {
       // L1：execute.after 入站归档
       // -----------------------------------------------------------------------
       async function onExecuteAfter(event) {
-        let telemetry = { env };
+        let telemetry = baseTelemetry;
         try {
           if (!event || event.status !== "completed") return;
           const sessionID = event.sessionID;
@@ -930,7 +946,7 @@ export function createLiveCompactPlugin(options = {}) {
       // L2/L3：context 请求期投影与通知
       // -----------------------------------------------------------------------
       async function onContext(event) {
-        let telemetry = { env };
+        let telemetry = baseTelemetry;
         try {
           if (!event || typeof event !== "object") return;
           const sessionID = event.sessionID;
@@ -1043,7 +1059,7 @@ export function createLiveCompactPlugin(options = {}) {
       // L2：experimental.idle 本地确定性小切
       // -----------------------------------------------------------------------
       async function onIdle(event) {
-        let telemetry = { env };
+        let telemetry = baseTelemetry;
         try {
           const sessionID = event?.sessionID;
           if (!sessionID) return;
@@ -1308,7 +1324,7 @@ export function createLiveCompactPlugin(options = {}) {
           rememberBounded(pool.seenStepIds, poolStepKey, MAX_SEEN_STEPS * 4);
         }
 
-        let telemetry = { env };
+        let telemetry = baseTelemetry;
         const entry = ensureSession(sessionID, data.model ?? null);
         if (!entry.ownerInstanceId || !pool.liveInstances.has(entry.ownerInstanceId)) {
           claimSessionOwnership(entry);
@@ -1444,7 +1460,7 @@ export function createLiveCompactPlugin(options = {}) {
         if (dedupKey && pool.seenCompactions.has(dedupKey)) return;
         if (dedupKey) rememberBounded(pool.seenCompactions, dedupKey);
 
-        let telemetry = { env };
+        let telemetry = baseTelemetry;
         const entry = ensureSession(sessionID, data.model ?? null);
         if (!entry.ownerInstanceId || !pool.liveInstances.has(entry.ownerInstanceId)) {
           claimSessionOwnership(entry);
@@ -1490,7 +1506,7 @@ export function createLiveCompactPlugin(options = {}) {
         if (!shouldHandleEventForSession(sessionID)) return;
         if (!sessions.has(sessionID) && pool.deletedSessions.has(sessionID)) return;
         rememberBounded(pool.deletedSessions, sessionID);
-        let telemetry = { env };
+        let telemetry = baseTelemetry;
         const entry = sessions.get(sessionID);
         try {
           let stateDir = entry?.stateDir;
@@ -1509,13 +1525,14 @@ export function createLiveCompactPlugin(options = {}) {
 
           if (!stateDir) {
             const loaded = configLoader.get();
-            const resolved = resolveModelConfig(loaded.config, "", {}, env);
+            const resolved = resolveModelConfig(loaded.config, "", {}, runtimeContext);
             stateDir = resolved.effective.stateDir;
             telemetry = telemetryOf(resolved.effective);
           } else if (entry?.effective) {
             telemetry = telemetryOf(entry.effective);
           }
           const removed = deleteSessionState(sessionID, stateDir, {
+            ctx,
             env,
             stateDir,
           });
@@ -1552,16 +1569,16 @@ export function createLiveCompactPlugin(options = {}) {
               try {
                 await handleEvent(event);
               } catch (error) {
-                logError("事件处理失败", error, { env });
+                logError("事件处理失败", error, baseTelemetry);
               }
             }
           } catch (error) {
             if (eventAbort.signal.aborted) return;
-            logError("事件流订阅终止", error, { env });
+            logError("事件流订阅终止", error, baseTelemetry);
           }
         })();
       } else {
-        logEvent({ event: "event_stream", result: "unavailable" }, { env });
+        logEvent({ event: "event_stream", result: "unavailable" }, baseTelemetry);
       }
 
       // -----------------------------------------------------------------------
@@ -1698,7 +1715,7 @@ export function createLiveCompactPlugin(options = {}) {
           const error = new Error("ctx.session.synthetic 不可用，无法输出 /live-compact 反馈");
           logEvent(
             { event: "command_feedback_unavailable", sessionID, error: error.message },
-            { env },
+            baseTelemetry,
           );
           process.stderr.write(`[opencode-live-compact] ${error.message}\n`);
           throw error;
@@ -1724,7 +1741,7 @@ export function createLiveCompactPlugin(options = {}) {
                 attempt: index + 1,
                 error: error?.message ?? String(error),
               },
-              { env },
+              baseTelemetry,
             );
             if (index < feedbackShapes.length - 1) {
               // 兼容宿主参数形状差异：仅当当前形状调用抛错时尝试下一个形状。
@@ -1738,7 +1755,7 @@ export function createLiveCompactPlugin(options = {}) {
             sessionID,
             error: lastError?.message ?? String(lastError),
           },
-          { env },
+          baseTelemetry,
         );
         process.stderr.write(
           `[opencode-live-compact] /live-compact 反馈发送失败: ${lastError?.message ?? String(lastError)}\n`,
@@ -1844,7 +1861,7 @@ export function createLiveCompactPlugin(options = {}) {
             } catch (error) {
               logEvent(
                 { event: "tool_reload", result: "failed", error: error?.message ?? String(error) },
-                { env },
+                baseTelemetry,
               );
               process.stderr.write(
                 `[opencode-live-compact] ctx.tool.reload() 失败: ${error?.message ?? String(error)}\n`,
@@ -1852,10 +1869,10 @@ export function createLiveCompactPlugin(options = {}) {
             }
           }
         } catch (error) {
-          logError("注册 live_compact_context 工具失败", error, { env });
+          logError("注册 live_compact_context 工具失败", error, baseTelemetry);
         }
       } else {
-        logEvent({ event: "tool_transform", result: "unavailable" }, { env });
+        logEvent({ event: "tool_transform", result: "unavailable" }, baseTelemetry);
       }
 
       if (typeof ctx.command?.transform === "function") {
@@ -1875,10 +1892,10 @@ export function createLiveCompactPlugin(options = {}) {
           });
           if (registration) registrations.push(registration);
         } catch (error) {
-          logError("注册 /live-compact 命令失败", error, { env });
+          logError("注册 /live-compact 命令失败", error, baseTelemetry);
         }
       } else {
-        logEvent({ event: "command_transform", result: "unavailable" }, { env });
+        logEvent({ event: "command_transform", result: "unavailable" }, baseTelemetry);
       }
 
       if (typeof ctx.tool?.hook === "function") {
@@ -1886,10 +1903,10 @@ export function createLiveCompactPlugin(options = {}) {
           const registration = await ctx.tool.hook("execute.after", onExecuteAfter);
           if (registration) registrations.push(registration);
         } catch (error) {
-          logError("注册 execute.after 钩子失败", error, { env });
+          logError("注册 execute.after 钩子失败", error, baseTelemetry);
         }
       } else {
-        logEvent({ event: "tool_hook", result: "unavailable", hook: "execute.after" }, { env });
+        logEvent({ event: "tool_hook", result: "unavailable", hook: "execute.after" }, baseTelemetry);
       }
 
       if (typeof ctx.session?.hook === "function") {
@@ -1897,7 +1914,7 @@ export function createLiveCompactPlugin(options = {}) {
           const registration = await ctx.session.hook("context", onContext);
           if (registration) registrations.push(registration);
         } catch (error) {
-          logError("注册 context 钩子失败", error, { env });
+          logError("注册 context 钩子失败", error, baseTelemetry);
         }
         try {
           const registration = await ctx.session.hook("experimental.idle", onIdle);
@@ -1911,14 +1928,14 @@ export function createLiveCompactPlugin(options = {}) {
               warning: "宿主不支持 experimental.idle，已跳过 L2 空闲钩子注册",
               error: error?.message ?? String(error),
             },
-            { env },
+            baseTelemetry,
           );
           process.stderr.write(
             `[opencode-live-compact] experimental.idle 钩子不可用（已跳过）: ${error?.message ?? String(error)}\n`,
           );
         }
       } else {
-        logEvent({ event: "session_hook", result: "unavailable", hook: "context" }, { env });
+        logEvent({ event: "session_hook", result: "unavailable", hook: "context" }, baseTelemetry);
       }
 
       // -----------------------------------------------------------------------
@@ -1939,7 +1956,7 @@ export function createLiveCompactPlugin(options = {}) {
           try {
             if (typeof registration?.dispose === "function") await registration.dispose();
           } catch (error) {
-            logError("cleanup 释放注册句柄失败", error, { env });
+            logError("cleanup 释放注册句柄失败", error, baseTelemetry);
           }
         }
         registrations.length = 0;
@@ -1951,7 +1968,7 @@ export function createLiveCompactPlugin(options = {}) {
             try {
               if (typeof release === "function") release();
             } catch (error) {
-              logError("cleanup 释放 pin 失败", error, { env });
+              logError("cleanup 释放 pin 失败", error, baseTelemetry);
             }
             pins.delete(sessionID);
           }
@@ -1966,7 +1983,7 @@ export function createLiveCompactPlugin(options = {}) {
           pool.deletedSessions.clear();
           sharedRuntime.pools.delete(pool.key);
         }
-        logEvent({ event: "plugin_cleanup", result: "done" }, { env });
+        logEvent({ event: "plugin_cleanup", result: "done" }, baseTelemetry);
       };
     },
   };
