@@ -4,8 +4,6 @@
 
 export const DEFAULT_ACTIVE_WORK_HYSTERESIS = 2;
 
-export const lightModel = { preset: "latest", lambda: 2, fidelityContract: true };
-
 export const fidelityContract = [
   "Preserve the latest request and all binding constraints.",
   "Keep exact names, numbers, units and source references.",

@@ -54,7 +54,12 @@ function excludedTools(config) {
 // 防止归档路径落在 Shadow 保险库内部（避免自我归档/污染备份）。
 function touchesVault(args, path, cwd) {
   if (typeof path !== "string" || path.trim() === "") return false;
-  const root = resolve(path);
+  let root = resolve(path);
+  try {
+    root = realpathSync(root);
+  } catch {
+    // Shadow 路径尚不存在时回退到 resolve 结果。
+  }
   let input = "";
   try {
     input = JSON.stringify(args ?? {})
@@ -70,7 +75,7 @@ function touchesVault(args, path, cwd) {
   ) {
     return true;
   }
-  for (const candidate of [args?.path, args?.file_path, args?.file, args?.directory]) {
+  for (const candidate of [args?.path, args?.file_path, args?.filePath, args?.file, args?.directory]) {
     if (typeof candidate !== "string") continue;
     let full = resolve(cwd ?? process.cwd(), candidate);
     if (full === root || full.startsWith(root + sep)) return true;
@@ -93,7 +98,7 @@ function structured(text, lines, preset) {
     const leading = /^\s*[[{]/.exec(text);
     if (!leading) return undefined;
     openAt = leading[0].length - 1;
-  } else if (!/^[\s[{]/.test(text)) {
+  } else if (!/^\s*[[{]/.test(text.slice(0, 64))) {
     return undefined;
   }
   const keys = paper ? (obj) => Object.keys(obj).slice(0, 32).join(", ").slice(0, 500) : previewKeys;
@@ -135,7 +140,10 @@ function excerpt(lines) {
   const parts = [head];
   if (error >= 0) {
     const at = lines[error].search(diagnostic);
-    parts.push(`[first error @ line ${error + 1}] ${lines[error].slice(Math.max(0, at - 150), at + 450)}`);
+    const startAt = Math.max(0, at - 150);
+    const head = safeSliceStart(lines[error], at + 450);
+    const snippet = safeSliceEnd(head, head.length - startAt);
+    parts.push(`[first error @ line ${error + 1}] ${snippet}`);
   }
   parts.push(
     lines.length > 65 ? `[omitted lines 31–${lines.length - 35}, edges may be clipped]` : "[middle omitted]",
@@ -219,20 +227,19 @@ export function offloadToolResult({
 
   const large = text.length > 200000;
   const roomTokens = Number.isFinite(room) ? room : controller.room;
+  const total = estimateTokens(text);
   // 接近窗口压力时，允许更早归档，避免下一次请求直接超窗。
   const pressure =
     !large &&
     preset === "latest" &&
     Number.isFinite(roomTokens) &&
     roomTokens > 0 &&
-    Math.ceil(text.length / 4) >= roomTokens &&
+    total >= roomTokens &&
     pressureCandidate({ toolName: name, isError: isError === true });
   const floor = pressure
     ? Math.min(threshold, Math.max(minTokens, 2 * POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS))
     : threshold;
   if (!large && Buffer.byteLength(text) * 2 < floor) return undefined;
-
-  const total = estimateTokens(text);
   if (!large && total <= floor) return undefined;
 
   const lines = text.split("\n");
@@ -261,7 +268,7 @@ export function offloadToolResult({
   if (
     !priced &&
     (!pressure ||
-      Math.ceil(preview.length / 4) >= roomTokens ||
+      cost >= roomTokens ||
       total < 2 * measuredPreviewFloorBase(cost, bodyTokens) ||
       !guarded?.())
   ) {

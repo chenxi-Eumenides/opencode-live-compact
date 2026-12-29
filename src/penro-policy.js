@@ -7,16 +7,16 @@
  * - Layer 1 (`inventoryContext`): pure objective topology partition, zero thresholds or estimators.
  * - Layer 2 (`PolicyController`): pure expected-value economics + physical safety valve, delegating
  *   all online adaptation and [min, max] bounds to `SessionEstimators` (`./penro-estimators.js`).
- * - Layer 3 (`renderDecisionNotice`, `validateDeletionBoundary`): pure obedient view & multi-span guard.
+ * - Layer 3 (`deletionBoundaryError`): multi-span contiguous boundary guard.
  */
 
 import { POLICY_PRIORS, SessionEstimators } from "./penro-estimators.js";
-export { POLICY_PRIORS, SessionEstimators } from "./penro-estimators.js";
+export { POLICY_PRIORS } from "./penro-estimators.js";
 
 import { resolveDefaultLambda, DEFAULT_ACTIVE_WORK_HYSTERESIS, policySettings } from "./penro-presets.js";
 
 /** [Exact Price Accounting] Cache-equivalent cost of 1 compaction turn + suffix KV cache rewrite. */
-export function computeFixedCompactionCost(
+function computeFixedCompactionCost(
   rates,
   cacheWriteMultiplier,
   inputAfter,
@@ -34,7 +34,7 @@ export function computeFixedCompactionCost(
 }
 
 /** [Exact Price Accounting] Cache-equivalent cost of 1 re-read round trip (plus reloading itemTokens). */
-export function computeReworkCost(rates, cacheWriteMultiplier, latestTokens, itemTokens = 0) {
+function computeReworkCost(rates, cacheWriteMultiplier, latestTokens, itemTokens = 0) {
   const [rIn, rCached, rOut] = rates;
   const rC = Math.max(1e-9, rCached);
   const kOut = rOut / rC;
@@ -231,15 +231,8 @@ export class PolicyController {
     this.cfg = cfg;
   }
 
-  updateRates(rates) {
-    this.cfg = { ...this.cfg, rates };
-  }
-
   getCompactOut() {
     return this.est.getCompactOut();
-  }
-  getActiveRent() {
-    return this.rentActive;
   }
   getReuseTau() {
     return this.est.getTau();
@@ -313,13 +306,23 @@ export class PolicyController {
     if (decision.urgent) this.lastUrgentHeadroom = decision.urgentHeadroom;
   }
 
-  decide(nodes, latestTokens, { quiet = false, allowUrgent = true, minimumRelief = 0, deferNotice = false } = {}) {
+  decide(
+    nodes,
+    latestTokens,
+    {
+      quiet = false,
+      allowUrgent = true,
+      minimumRelief = 0,
+      deferNotice = false,
+      observeStep = true,
+    } = {},
+  ) {
     // Keep observing growth and rent without consuming a suppressed trigger.
     const postCompactionCooldown = this.justCompacted || quiet;
     this.justCompacted = false;
     const readHardCap = this.cfg.readHardCapTokens ?? POLICY_PRIORS.DEFAULT_READ_HARD_CAP;
     const cw = this.cfg.cacheWriteMultiplier ?? 1;
-    this.est.observeStep(latestTokens, readHardCap);
+    if (observeStep) this.est.observeStep(latestTokens, readHardCap);
 
     const inv = inventoryContext(nodes);
     const tau = this.est.getTau();
@@ -692,9 +695,7 @@ export class PolicyController {
       foldOnlyAuthorized: mode === "fold" || this.foldOnlyLatch,
       allowedUpToId,
       protectedTailStartId: tailStart?.id,
-      notice: "",
     };
-    decision.notice = renderDecisionNotice(decision);
     // Standalone callers receive this notice directly. Host first checks the
     // rendered grant, retry scope and post-fold minimum in the session.
     if (!deferNotice) this.onNoticeDelivered(decision);
@@ -705,16 +706,6 @@ export class PolicyController {
 // ============================================================================
 // LAYER 3: PURE OBEDIENT VIEW & MULTI-SPAN CONTIGUOUS GUARD
 // ============================================================================
-
-export function renderDecisionNotice(decision) {
-  if (!decision.shouldNotify) return "";
-  const k = (decision.removableTokens / 1000).toFixed(1);
-  if (decision.mode === "fold") {
-    return `[Penro Loop] ${decision.inventory.summaryCount} summaries (${k}K) eligible to fold.`;
-  }
-  const extra = decision.piggybackFold ? ` (+ piggyback fold ${decision.inventory.summaryCount} summaries)` : "";
-  return `[Penro Loop] ${decision.mode}: ${decision.candidateIds.length} nodes (${k}K) eligible up to ${decision.allowedUpToId}${extra}.`;
-}
 
 function sequenceError(allowed, requested, kind) {
   if (requested.length < 2) return null;
@@ -745,9 +736,6 @@ export function deletionBoundaryError(decision, requestedIds) {
     sequenceError(decision.order?.work ?? work, reqWork, "work");
 }
 
-export function validateDeletionBoundary(decision, requestedIds) {
-  return deletionBoundaryError(decision, requestedIds) === null;
-}
 export * from "./penro-rates.js";
 export * from "./penro-presets.js";
 

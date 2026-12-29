@@ -27,12 +27,6 @@ class InvalidRecord extends Error {
   }
 }
 
-export function isPersisted(manager) {
-  if (typeof manager?.isPersisted === "function") return manager.isPersisted() !== false;
-  if (typeof manager?.getSessionFile === "function") return Boolean(manager.getSessionFile());
-  return true;
-}
-
 // Shadow 根目录解析：
 // - config.shadowDir 优先；
 // - config.stateDir 生成 <stateDir>/shadow；
@@ -125,16 +119,6 @@ function sessionDirectory(root, version, key) {
   if (directoryInfo(root) && directoryInfo(versionPath) && directoryInfo(path)) return path;
 }
 
-export function hasShadowSession(sessionId, root) {
-  if (!sessionId) return false;
-  try {
-    return VERSIONS.some((version) => sessionDirectory(root, version, sessionKey(sessionId)));
-  } catch {
-    // 根目录不可读或不是目录时按无会话处理。
-    return false;
-  }
-}
-
 function readRegularFile(path, limit) {
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (!info) return undefined;
@@ -208,8 +192,13 @@ export function verifyFold(target, checksum, sessionId, root) {
   const dir = sessionDirectory(root, "v3", sessionKey(sessionId));
   if (!dir) return false;
   const ref = { dir, key: targetKey(sessionId, target), version: "v3" };
-  const record = readShadowRecord(ref, sessionId, { toolCallId: target });
-  return record?.archiveKind === "fold" && record.sha256 === checksum;
+  try {
+    const record = readShadowRecord(ref, sessionId, { toolCallId: target });
+    return record?.archiveKind === "fold" && record.sha256 === checksum;
+  } catch {
+    // 损坏归档不能绕过暂停保护。
+    return false;
+  }
 }
 
 function writeExclusiveDirect(path, data) {
@@ -294,7 +283,17 @@ function directoryBytes(path, info, forceRefresh, now) {
   return bytes;
 }
 
+// 仅透传遥测相关选项，避免把容量配置等业务参数混入日志调用。
+function telemetryOptions(options = {}) {
+  const out = {};
+  for (const key of ["logPath", "stateDir", "logMaxKb", "ctx", "env", "debug"]) {
+    if (options[key] !== undefined) out[key] = options[key];
+  }
+  return out;
+}
+
 export function pruneShadow(root, sessionId, turnIndex, options = {}) {
+  const telemetry = telemetryOptions(options);
   const currentKey = sessionKey(sessionId);
   const maxBytes = resolveShadowMaxBytes(options);
   const directories = [];
@@ -330,16 +329,18 @@ export function pruneShadow(root, sessionId, turnIndex, options = {}) {
         rmSync(path, { recursive: true, force: true });
         dirBytesCache.delete(path);
         totalBytes -= bytes;
-        logEvent({ event: "shadow_eviction", result: "removed", bytes, totalBytes, turnIndex });
+        logEvent({ event: "shadow_eviction", result: "removed", bytes, totalBytes, turnIndex }, telemetry);
       } catch {
-        logEvent({ event: "shadow_eviction", result: "failed", turnIndex });
+        logEvent({ event: "shadow_eviction", result: "failed", turnIndex }, telemetry);
       } finally {
         release?.();
       }
     }
-    if (totalBytes > maxBytes) logEvent({ event: "shadow_eviction", result: "over_limit", totalBytes, maxBytes, turnIndex });
+    if (totalBytes > maxBytes) {
+      logEvent({ event: "shadow_eviction", result: "over_limit", totalBytes, maxBytes, turnIndex }, telemetry);
+    }
   } catch {
-    logEvent({ event: "shadow_eviction", result: "failed", turnIndex });
+    logEvent({ event: "shadow_eviction", result: "failed", turnIndex }, telemetry);
   }
 }
 
@@ -353,9 +354,10 @@ export function shadowTarget(sessionId, targetId, root) {
 
 export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnIndex, deferPrune = false, ...options } = {}) {
   const targetId = String(cut.targetId || cut.toolCallId || "");
+  const telemetry = telemetryOptions(options);
   function unavailable(status, reason) {
-    logEvent({ event: "shadow", result: status, targetId, reason, turnIndex });
-    return { status };
+    logEvent({ event: "shadow", result: status, targetId, reason, turnIndex }, telemetry);
+    return { status, reason };
   }
   if (!targetId || !sessionId) return unavailable("unavailable", !targetId ? "missing_target" : "missing_session");
 
@@ -363,6 +365,10 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
   const { dir, key, path } = shadowTarget(sessionId, targetId, base);
   const body = Buffer.from(cut.text);
   const checksum = sha256(body);
+  // 单条超过召回读取上限的备份写入后永远无法读回，直接拒绝而不是静默落盘。
+  if (body.length > RECALL_MAX_BYTES) {
+    return unavailable("unavailable", "too_large");
+  }
   try {
     makePrivateDirectory(base);
     const folder = join(base, "v3");
@@ -384,8 +390,8 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
       if (old && old.sha256 !== checksum) throw new InvalidRecord("changed_body");
     }
 
-    if (cut.archiveKind && (body.length > RECALL_MAX_BYTES ||
-        directoryBytes(dir, directoryInfo(dir), true, Date.now()) + body.length + 2048 > resolveShadowMaxBytes(options))) {
+    if (cut.archiveKind &&
+        directoryBytes(dir, directoryInfo(dir), true, Date.now()) + body.length + 2048 > resolveShadowMaxBytes(options)) {
       return unavailable("full", "archive_limit");
     }
     const metaPath = join(dir, `${key}.meta.json`);
@@ -415,45 +421,6 @@ export function rememberOriginal(cut, sessionId, root = shadowRoot(), { turnInde
   }
 }
 
-// Preferences are private per-session metadata. Keep them out of the projection,
-// archive index and eviction pool. Reading defaults never creates storage.
-export function loadPreferences(id, root) {
-  if (!id) return;
-  try {
-    const dir = join(root, ".settings");
-    if (!directoryInfo(root) || !directoryInfo(dir)) return;
-    makePrivateDirectory(root);
-    makePrivateDirectory(dir);
-    const bytes = readRegularFile(join(dir, sessionKey(id) + ".json"), 1024);
-    if (!bytes) return;
-    const { preset, frozen, enabled, panel, statusbar } = JSON.parse(bytes.toString("utf8"));
-    if (!["latest", "experimental", "paper-v1"].includes(preset) || typeof frozen !== "boolean") return;
-    const preferences = { preset, frozen };
-    if (typeof enabled === "boolean") preferences.enabled = enabled;
-    if (typeof panel === "boolean") preferences.panel = panel;
-    if (typeof statusbar === "boolean") preferences.statusbar = statusbar;
-    return preferences;
-  } catch { /* Untrusted or incomplete metadata cannot set options. */ }
-}
-
-export function savePreferences(id, root, { preset, frozen, enabled, panel, statusbar }) {
-  if (!id) return false;
-  const dir = join(root, ".settings");
-  const target = join(dir, sessionKey(id) + ".json");
-  const staging = target + "." + randomUUID();
-  try {
-    makePrivateDirectory(root);
-    makePrivateDirectory(dir);
-    writeFileSync(staging, JSON.stringify({ preset, frozen, enabled, panel, statusbar }), { mode: 0o600, flag: "wx" });
-    try { renameSync(staging, target); }
-    finally { rmSync(staging, { force: true }); }
-    return true;
-  } catch {
-    // 偏好写入失败不影响当前回合；调用方可用返回值判断。
-    return false;
-  }
-}
-
-export function vaultDirectory(id, root = shadowRoot()) {
+function vaultDirectory(id, root = shadowRoot()) {
   return join(resolve(root), "v3", sessionKey(id));
 }

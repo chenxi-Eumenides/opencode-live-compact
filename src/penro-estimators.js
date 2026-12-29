@@ -135,9 +135,6 @@ export class SessionEstimators {
   getSummaryRatio() {
     return this.ewmaSummaryRatio;
   }
-  getFoldRatio() {
-    return this.ewmaFoldRatio;
-  }
   getDoneMissRate() {
     if (this.experimental) return Math.min(3.0, this.archiveMisses / Math.max(1, this.doneCompactions));
     return this.archiveMisses === 0

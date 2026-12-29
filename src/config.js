@@ -572,17 +572,25 @@ function normalizeModelOverride(pattern, rawOverride, warnings) {
  * 校验/规范化一份原始配置对象。
  * 返回 { config, warnings }，config 为补全默认值后的完整配置。
  */
+// 标记经 normalizeRawConfig 规范化后的配置对象，resolveModelConfig 热路径可跳过重复全量规范化。
+const NORMALIZED_CONFIGS = new WeakSet();
+
+function markNormalizedConfig(config) {
+  NORMALIZED_CONFIGS.add(config);
+  return config;
+}
+
 function normalizeRawConfig(raw) {
   const config = cloneDefaults();
   config.models = {};
   const warnings = [];
 
   if (raw === undefined) {
-    return { config, warnings };
+    return { config: markNormalizedConfig(config), warnings };
   }
   if (!isPlainObject(raw)) {
     warnings.push("配置根节点必须是 JSON 对象，已整体回落默认配置");
-    return { config, warnings };
+    return { config: markNormalizedConfig(config), warnings };
   }
 
   for (const key of Object.keys(raw)) {
@@ -596,6 +604,16 @@ function normalizeRawConfig(raw) {
       warnings.push(
         `${key}：${result.issue}，已回落默认值 ${JSON.stringify(DEFAULT_CONFIG[key])}`,
       );
+      continue;
+    }
+    // 顶层 ingressExcludedTools 的 { append: [...] } 展平为普通数组；
+    // 顶层不存在“低层基线”之外还要保留的合并语义，避免后续模型/会话合并时继续嵌套对象。
+    if (
+      key === "ingressExcludedTools" &&
+      isPlainObject(result.value) &&
+      Array.isArray(result.value.append)
+    ) {
+      config[key] = [...result.value.append];
       continue;
     }
     config[key] = result.value;
@@ -620,7 +638,7 @@ function normalizeRawConfig(raw) {
     }
   }
 
-  return { config, warnings };
+  return { config: markNormalizedConfig(config), warnings };
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +676,7 @@ function readJsoncConfigFile(path, logger) {
     const message = `读取配置文件状态失败 (${path}): ${err?.message ?? err}`;
     const error = new Error(message);
     error.cause = err;
+    error.transient = true;
     logError(logger, message, error);
     return {
       exists: false,
@@ -672,6 +691,7 @@ function readJsoncConfigFile(path, logger) {
   if (!stat.isFile()) {
     const message = `配置路径不是普通文件 (${path})`;
     const error = new Error(message);
+    error.transient = true;
     logError(logger, message, error);
     return {
       exists: false,
@@ -690,6 +710,7 @@ function readJsoncConfigFile(path, logger) {
     const message = `读取配置文件失败 (${path}): ${err?.message ?? err}`;
     const error = new Error(message);
     error.cause = err;
+    error.transient = true;
     logError(logger, message, error);
     return {
       exists: true,
@@ -742,9 +763,22 @@ function readJsoncConfigFile(path, logger) {
   };
 }
 
+// 合并 ingressExcludedTools：仅当高层是 { append: [...] } 时追加到低层已有数组/append 对象；
+// 其他形状按高层覆盖处理。
+function mergeIngressExcludedTools(prior, incoming) {
+  const clone = structuredClone(incoming);
+  if (!isPlainObject(clone) || !Array.isArray(clone.append)) return clone;
+  if (Array.isArray(prior)) return [...prior, ...clone.append];
+  if (isPlainObject(prior) && Array.isArray(prior.append)) {
+    return { ...clone, append: [...prior.append, ...clone.append] };
+  }
+  return clone;
+}
+
 /**
  * 合并多层原始配置对象（低优先级 → 高优先级）。
  * - 标量/数组字段：高层覆盖低层；
+ * - ingressExcludedTools：高层 { append: [...] } 时追加到低层已有列表；
  * - models 映射：按匹配键合并，相同键内的字段做浅合并，避免高层 options 清空配置文件中的其他模型规则。
  */
 export function mergeRawConfigs(...layers) {
@@ -760,7 +794,15 @@ export function mergeRawConfigs(...layers) {
           if (!mergedModels) mergedModels = {};
           for (const [pattern, override] of Object.entries(value)) {
             if (isPlainObject(override) && isPlainObject(mergedModels[pattern])) {
-              mergedModels[pattern] = { ...mergedModels[pattern], ...override };
+              const prior = mergedModels[pattern];
+              const next = { ...structuredClone(prior), ...structuredClone(override) };
+              if (Object.hasOwn(override, "ingressExcludedTools")) {
+                next.ingressExcludedTools = mergeIngressExcludedTools(
+                  prior.ingressExcludedTools,
+                  override.ingressExcludedTools,
+                );
+              }
+              mergedModels[pattern] = next;
             } else {
               mergedModels[pattern] = structuredClone(override);
             }
@@ -770,6 +812,10 @@ export function mergeRawConfigs(...layers) {
           merged.models = structuredClone(value);
           mergedModels = null;
         }
+        continue;
+      }
+      if (key === "ingressExcludedTools") {
+        merged[key] = mergeIngressExcludedTools(merged[key], value);
         continue;
       }
       merged[key] = structuredClone(value);
@@ -882,7 +928,7 @@ export function loadConfig({
 
   if (layers.length === 0) {
     return {
-      config: cloneDefaults(),
+      config: markNormalizedConfig(cloneDefaults()),
       path,
       ...(projectPath ? { projectPath } : {}),
       exists,
@@ -912,7 +958,7 @@ function statSignature(filePath) {
   try {
     const st = statSync(filePath);
     if (!st.isFile()) return "not-file";
-    return `file:${st.mtimeMs}:${st.size}`;
+    return `file:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
   } catch (err) {
     if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) return "missing";
     return `err:${err?.code ?? "unknown"}`;
@@ -963,8 +1009,9 @@ export function createConfigLoader({
       env,
       logger,
     });
-    // 出现非 ENOENT 读取异常时不缓存失败态，便于修复权限/文件后立即生效
-    if (loaded.error) {
+    // JSONC 语法/根节点错误按签名缓存，避免每个钩子重复同步重读并刷屏日志；
+    // 仅对非 ENOENT 的瞬时 stat/IO 异常跳过缓存，便于修复权限后立即生效。
+    if (loaded.error && loaded.error.transient === true) {
       cached = null;
       cachedSignature = null;
     } else {
@@ -1097,8 +1144,11 @@ export function resolveModelConfig(
   sessionOverrides = {},
   stateDirContext = process.env,
 ) {
-  // 防御性再规范化：允许调用方传入部分配置或未清洗的 models
-  const { config: base } = normalizeRawConfig(config);
+  // 已规范化的配置跳过重复全量清洗；直接传入部分/未清洗对象时仍防御性再规范化。
+  const base =
+    config && typeof config === "object" && NORMALIZED_CONFIGS.has(config)
+      ? config
+      : normalizeRawConfig(config).config;
 
   const parsed = parseModelRef(modelRef);
   const { providerID, modelID, variant, fullKey, fullVariantKey, bareModelID } = parsed;
@@ -1163,25 +1213,16 @@ export function resolveModelConfig(
     matchedPatterns.push(entry.pattern);
   }
 
-  // 最高优先级：运行时会话覆盖
+  // 最高优先级：运行时会话覆盖（复用 applyOverride 处理 ingressExcludedTools 的 { append } 语义）
   if (isPlainObject(sessionOverrides)) {
+    const normalizedOverrides = {};
     for (const key of Object.keys(sessionOverrides)) {
       if (key === "models") continue;
       const result = normalizeField(key, sessionOverrides[key], { allowFrozen: true });
       if (!result.known || !result.ok) continue;
-      if (
-        key === "ingressExcludedTools" &&
-        isPlainObject(result.value) &&
-        Array.isArray(result.value.append)
-      ) {
-        const current = Array.isArray(effective.ingressExcludedTools)
-          ? effective.ingressExcludedTools
-          : [];
-        effective.ingressExcludedTools = [...current, ...result.value.append];
-      } else {
-        effective[key] = structuredClone(result.value);
-      }
+      normalizedOverrides[key] = result.value;
     }
+    applyOverride(effective, normalizedOverrides);
   }
 
   // stateDir：null/未设置时解析为 OpenCode 状态目录下的 live-compact

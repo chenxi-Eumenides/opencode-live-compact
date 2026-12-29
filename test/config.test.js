@@ -1032,3 +1032,90 @@ describe("config.example.jsonc", () => {
     assert.deepEqual(disabled.matchedPatterns, ["*", "some-provider/*"]);
   });
 });
+
+describe("审计回归：ingressExcludedTools 展平与配置加载缓存", () => {
+  test("顶层 ingressExcludedTools { append } 展平为数组，并与模型级/会话级 append 叠加", () => {
+    const dir = makeTempDir();
+    const path = writeConfig(
+      dir,
+      "excluded-append.jsonc",
+      JSON.stringify({
+        ingressExcludedTools: { append: ["foo"] },
+        models: {
+          "deepseek-v4.1-flash": {
+            ingressExcludedTools: { append: ["bar"] },
+          },
+        },
+      }),
+    );
+    const loaded = loadConfig({ configPath: path });
+    assert.deepEqual(loaded.warnings, []);
+    assert.deepEqual(loaded.config.ingressExcludedTools, ["foo"]);
+
+    const modelOnly = resolveModelConfig(
+      loaded.config,
+      "gateway/opencode-go/deepseek-v4.1-flash",
+    );
+    assert.deepEqual(modelOnly.effective.ingressExcludedTools, ["foo", "bar"]);
+
+    const sessionOnly = resolveModelConfig(loaded.config, "gateway/other", {
+      ingressExcludedTools: { append: ["bar"] },
+    });
+    assert.deepEqual(sessionOnly.effective.ingressExcludedTools, ["foo", "bar"]);
+
+    const both = resolveModelConfig(
+      loaded.config,
+      "gateway/opencode-go/deepseek-v4.1-flash",
+      { ingressExcludedTools: { append: ["baz"] } },
+    );
+    assert.deepEqual(both.effective.ingressExcludedTools, ["foo", "bar", "baz"]);
+  });
+
+  test("mergeRawConfigs 多层合并中高层 { append } 与低层数组正确追加（含模型内字段）", () => {
+    const merged = mergeRawConfigs(
+      {
+        ingressExcludedTools: ["foo"],
+        models: { m: { ingressExcludedTools: ["foo"] } },
+      },
+      {
+        ingressExcludedTools: { append: ["bar"] },
+        models: { m: { ingressExcludedTools: { append: ["bar"] } } },
+      },
+    );
+    assert.deepEqual(merged.ingressExcludedTools, ["foo", "bar"]);
+    assert.deepEqual(merged.models.m.ingressExcludedTools, ["foo", "bar"]);
+  });
+
+  test("createConfigLoader 对非法 JSONC 按文件签名缓存异常（不重复告警），修复后恢复正常加载", () => {
+    const dir = makeTempDir();
+    const path = writeConfig(dir, "hot-syntax-cached.jsonc", '{ "enabled": false }');
+    const errors = [];
+    const logger = { error: (...args) => errors.push(args) };
+    const loader = createConfigLoader({ configPath: path, logger });
+
+    const good = loader.get();
+    assert.equal(good.config.enabled, false);
+    assert.equal(errors.length, 0);
+
+    writeFileSync(path, '{ "enabled": }', "utf8");
+    const future = new Date(Date.now() + 5000);
+    utimesSync(path, future, future);
+    const broken = loader.get();
+    assert.equal(errors.length, 1);
+    assert.ok(broken.error instanceof Error);
+
+    for (let index = 0; index < 3; index += 1) {
+      assert.equal(loader.get(), broken);
+    }
+    assert.equal(errors.length, 1, "同一损坏文件签名不应重复读取与告警");
+
+    writeFileSync(path, '{ "enabled": true, "localCut": false }', "utf8");
+    const later = new Date(Date.now() + 10000);
+    utimesSync(path, later, later);
+    const fixed = loader.get();
+    assert.equal(fixed.error, undefined);
+    assert.equal(fixed.config.enabled, true);
+    assert.equal(fixed.config.localCut, false);
+    assert.equal(errors.length, 1);
+  });
+});

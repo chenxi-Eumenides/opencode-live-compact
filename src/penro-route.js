@@ -127,8 +127,13 @@ function protectedMessage(entry) {
 }
 
 // Responses 协议判断：只在 api 或 package 明确指向 responses 时生效。
+// api 可能是字符串，也可能是 { id, npm, url } 对象形态。
 function responsesProtocol(model) {
-  const api = String(model?.api ?? "");
+  const rawApi = model?.api;
+  const api =
+    rawApi && typeof rawApi === "object"
+      ? [rawApi.id, rawApi.npm, rawApi.url].filter(Boolean).join(" ")
+      : String(rawApi ?? "");
   const pkg = String(model?.package ?? "");
   return /responses/i.test(api) || /responses/i.test(pkg);
 }
@@ -152,7 +157,7 @@ export function appendOnlyReason(mode, model, messages) {
   const match = /^gpt-(\d+)(?:\.(\d+))?/i.exec(name);
   const isResponsesModel =
     /^(?:o3|o4)\b/i.test(name) ||
-    (match && (+match[1] > 6 || (+match[1] === 6 && +match[2] >= 2)));
+    (match && (+match[1] > 6 || (+match[1] === 6 && Number(match[2] ?? 0) >= 2)));
   if (isResponsesModel && responsesProtocol(model)) return "responses";
   return undefined;
 }

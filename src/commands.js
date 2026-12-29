@@ -137,36 +137,18 @@ function extractOverrides(session) {
 }
 
 async function readSession(handlers, sessionID) {
-  const getter = resolveHandler(handlers, [
-    "getSession",
-    "readSession",
-    "getSessionState",
-    "readSessionState",
-    "getState",
-  ]);
+  const getter = resolveHandler(handlers, ["getSession"]);
   if (!getter) return { overrides: {}, session: undefined };
   const session = await getter(sessionID);
   return { overrides: extractOverrides(session), session };
 }
 
 async function writeOverrides(handlers, sessionID, overrides) {
-  const setter = resolveHandler(handlers, [
-    "setSessionOverrides",
-    "updateSessionOverrides",
-    "writeSessionOverrides",
-    "applySessionOverrides",
-    "setOverrides",
-  ]);
-  if (setter) {
-    await setter(sessionID, overrides);
-    return;
+  const setter = resolveHandler(handlers, ["setSessionOverrides"]);
+  if (!setter) {
+    throw new Error("live-compact 命令缺少可用的会话覆写写入处理器（setSessionOverrides）");
   }
-  const updater = resolveHandler(handlers, ["updateSession", "patchSession", "updateSessionState"]);
-  if (updater) {
-    await updater(sessionID, { overrides });
-    return;
-  }
-  throw new Error("live-compact 命令缺少可用的会话覆写写入处理器（setSessionOverrides）");
+  await setter(sessionID, overrides);
 }
 
 // ---------------------------------------------------------------------------
@@ -185,7 +167,7 @@ function renderStatusMarkdown(sessionID, report) {
   if (typeof info.markdown === "string") return info.markdown;
   if (info.ok === false && info.error) return `❌ 读取状态失败：${info.error}`;
 
-  const effective = info.effectiveConfig ?? info.effective ?? info.config ?? {};
+  const effective = info.effective ?? info.effectiveConfig ?? info.config ?? {};
   const overrides = info.overrides ?? info.sessionOverrides ?? {};
   const state = info.state ?? {};
   const settings = info.controller?.settings ?? info.settings ?? info.policy ?? {};
@@ -205,12 +187,17 @@ function renderStatusMarkdown(sessionID, report) {
     return "```json\n" + JSON.stringify(info, null, 2) + "\n```";
   }
 
-  const model = info.model ?? info.modelKey ?? info.sessionModel ?? info.session?.model ?? "未知";
-  const modelLabel = typeof model === "string"
-    ? model
-    : model && typeof model === "object"
-      ? [model.providerID, model.id ?? model.modelID].filter(Boolean).join("/")
-      : JSON.stringify(model);
+  const model = info.model ?? info.modelKey ?? info.sessionModel ?? info.session?.model ?? null;
+  const modelLabel = (() => {
+    if (typeof model === "string") return model.trim() || "未知";
+    if (model && typeof model === "object") {
+      const base = [model.providerID, model.id ?? model.modelID].filter(Boolean).join("/");
+      const variant = typeof model.variant === "string" && model.variant ? `#${model.variant}` : "";
+      if (base) return `${base}${variant}`;
+      return variant || "未知";
+    }
+    return "未知";
+  })();
 
   const matched = info.matchedPatterns ?? info.matchedRules ?? effective.matchedPatterns ?? [];
   const matchedLabel = Array.isArray(matched) && matched.length > 0
@@ -258,6 +245,18 @@ function renderStatusMarkdown(sessionID, report) {
   }
   if (Object.keys(overrides).length > 0) {
     lines.push(`- 会话覆写：\`${JSON.stringify(overrides)}\``);
+  }
+  if (Array.isArray(info.configSources) && info.configSources.length > 0) {
+    const sources = info.configSources
+      .map((source) =>
+        typeof source === "string"
+          ? source
+          : source && typeof source === "object" && source.type
+            ? [source.type, source.path].filter(Boolean).join(": ")
+            : JSON.stringify(source),
+      )
+      .join(", ");
+    lines.push(`- 配置来源：${sources}`);
   }
 
   const cacheRate = info.cacheHitRate ?? info.cacheHit ?? stats.cacheHitRate ?? stats.cacheHit;
@@ -317,10 +316,10 @@ const TRI_STATE_KEYS = new Map([
  *
  * handlers 约定（均支持 sync 或 async）：
  *  - sendFeedback(sessionID, markdownText)：必需，输出命令反馈
- *  - getSession(sessionID)：返回 `{ overrides?, effectiveConfig?, matchedPatterns?, model?, state?, controller?, stats? }`
+ *  - getSession(sessionID)：返回 `{ overrides?, effective?, matchedPatterns?, model?, state?, controller?, stats? }`
  *  - setSessionOverrides(sessionID, overrides)：整体替换会话覆写对象
- *  - 可选别名：getSessionState/readSession/getState、updateSessionOverrides/setOverrides、
- *              getStatusReport/buildStatusReport/status、clearOverrides/resetSessionOverrides
+ *  - clearOverrides(sessionID)：清除会话覆写（可选；缺省时写空对象）
+ *  - getStatusReport(sessionID)：返回状态报告（可选；缺省时用 getSession 结果渲染）
  */
 export function createLiveCompactCommand(handlers = {}) {
   return {
@@ -328,6 +327,9 @@ export function createLiveCompactCommand(handlers = {}) {
     description: "查看与调整 OpenCode Live Compact 的当前会话配置（/live-compact help）",
     async execute(invocation) {
       const sessionID = invocation?.sessionID;
+      if (typeof sessionID !== "string" || sessionID.trim() === "") {
+        throw new Error("缺少有效的 sessionID，无法执行 /live-compact 命令。");
+      }
       const rawText = promptTextOf(invocation?.prompt);
       const parsed = parseLiveCompactCommand(rawText);
 
@@ -350,12 +352,7 @@ export function createLiveCompactCommand(handlers = {}) {
         }
 
         if (parsed.command === "status") {
-          const statusHandler = resolveHandler(handlers, [
-            "getStatusReport",
-            "buildStatusReport",
-            "statusReport",
-            "status",
-          ]);
+          const statusHandler = resolveHandler(handlers, ["getStatusReport"]);
           let report;
           if (statusHandler) {
             report = await statusHandler(sessionID);
@@ -370,12 +367,7 @@ export function createLiveCompactCommand(handlers = {}) {
         }
 
         if (parsed.command === "reset") {
-          const clear = resolveHandler(handlers, [
-            "clearOverrides",
-            "resetSessionOverrides",
-            "resetOverrides",
-            "clearSessionOverrides",
-          ]);
+          const clear = resolveHandler(handlers, ["clearOverrides"]);
           if (clear) await clear(sessionID);
           else await writeOverrides(handlers, sessionID, {});
           await sendFeedback("✅ 已清除当前会话的所有覆写，恢复配置文件默认值。");

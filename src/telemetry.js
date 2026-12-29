@@ -16,22 +16,11 @@ const appendFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND
 const DEFAULT_LOG_MAX_BYTES = 1024 * 1024;
 let warned = false;
 
-// 兼容两种调用方式：
-//   logEvent(record, { logPath, stateDir, logMaxKb, ctx, env, debug })
-//   logEvent(record, process.env) / logEvent(record)
+// 统一按 options 对象处理：logEvent(record, { logPath, stateDir, logMaxKb, ctx, env, debug })。
+// 不再猜测传入对象是否为 process.env，避免环境变量名碰撞改变遥测行为。
 function normalizeOptions(input) {
   if (!input || typeof input !== "object") return { env: process.env };
-  if (
-    "logPath" in input ||
-    "stateDir" in input ||
-    "logMaxKb" in input ||
-    "ctx" in input ||
-    "env" in input ||
-    "debug" in input
-  ) {
-    return { ...input, env: input.env ?? process.env };
-  }
-  return { env: input };
+  return { ...input, env: input.env ?? process.env };
 }
 
 function resolveMaxBytes(options) {
@@ -62,7 +51,7 @@ function openLog(file) {
 }
 
 /** 解析遥测日志路径：options.logPath > options.stateDir/events.jsonl > OpenCode 默认状态目录/events.jsonl。 */
-export function telemetryPath(options = {}) {
+function telemetryPath(options = {}) {
   const normalized = normalizeOptions(options);
   if (typeof normalized.logPath === "string" && normalized.logPath) return normalized.logPath;
   if (typeof normalized.stateDir === "string" && normalized.stateDir) return join(normalized.stateDir, "events.jsonl");

@@ -1,13 +1,19 @@
 // 适配器集成测试：使用完整 mock OpenCode V2 ctx，零外部依赖纯 ESM。
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createLiveCompactPlugin, PLUGIN_ID } from "../src/index.js";
-import { loadSessionState } from "../src/session-store.js";
+import {
+  createEmptySessionState,
+  loadSessionState,
+  saveSessionState,
+  sessionStatePath,
+} from "../src/session-store.js";
 import { rememberOriginal, shadowRoot } from "../src/shadow.js";
+import { fidelityContract } from "../src/penro-presets.js";
 
 const tempDirs = [];
 
@@ -2261,6 +2267,278 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
     assert.equal(state.controllerSnapshot.paused, false);
     assert.equal(state.controllerSnapshot.strikes, 0);
 
+    await cleanup();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. 审计修复回归（P0/P1）
+// ---------------------------------------------------------------------------
+
+describe("审计回归：首轮 fidelityContract / enabled:false / appendOnly", () => {
+  test("轻模型首轮 onContext 即注入 fidelityContract（configure 早于 appendSystemInstructions）", async () => {
+    const dir = makeTempDir();
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
+    const configPath = join(dir, "live-compact.jsonc");
+    writeFileSync(configPath, JSON.stringify({ enabled: true, allowSubAgents: true }), "utf8");
+    const env = makeEnv(stateDir, dir);
+    const model = makeModel();
+    const host = new MockHost({ configPath, models: [model] });
+    host.registerSession("ses_reg_fidelity", {
+      model: makeSessionModel(model.id, model.providerID),
+      history: [userEntry("msg_u1", "hello"), assistantEntry("msg_a1", { text: "hi" })],
+    });
+    const cleanup = await host.setup(createLiveCompactPlugin({ configPath, env }));
+
+    const first = await host.runContext("ses_reg_fidelity");
+    const systemText = first.system.map((part) => part.text ?? "").join("\n");
+    assert.ok(systemText.includes("<live_compact_instructions>"));
+    assert.ok(
+      systemText.includes(fidelityContract),
+      "首轮 context 就应注入 fidelityContract，不能等到后续 step/configure",
+    );
+    await cleanup();
+  });
+
+  test("enabled:false 时 onContext 不注入系统提示、不改写消息且不持久化状态文件", async () => {
+    const dir = makeTempDir();
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
+    const configPath = join(dir, "live-compact.jsonc");
+    writeFileSync(
+      configPath,
+      JSON.stringify({ enabled: false, allowSubAgents: true, localCut: true, stageFold: true }),
+      "utf8",
+    );
+    const env = makeEnv(stateDir, dir);
+    const host = new MockHost({ configPath, models: [makeModel()] });
+    const history = [
+      userEntry("msg_u1", "read"),
+      assistantEntry("msg_a1", {
+        text: "ok",
+        tools: [
+          {
+            id: "call_disabled",
+            name: "read",
+            input: { path: "big.txt" },
+            output: bigOutput("DISABLED_PAYLOAD", 30000),
+          },
+        ],
+      }),
+      userEntry("msg_u2", "next"),
+    ];
+    host.registerSession("ses_reg_disabled", { history });
+    const cleanup = await host.setup(createLiveCompactPlugin({ configPath, env }));
+
+    const system = [{ type: "text", text: "base system" }];
+    const event = await host.runContext("ses_reg_disabled", { system });
+    assert.deepEqual(event.system, [{ type: "text", text: "base system" }], "不应注入系统提示");
+    assert.deepEqual(event.messages, historyToMessages(history), "不应改写消息");
+    assert.equal(
+      existsSync(sessionStatePath("ses_reg_disabled", stateDir, env)),
+      false,
+      "enabled:false 不应持久化状态文件",
+    );
+    await cleanup();
+  });
+
+  test("appendOnly 生效时 onContext 跳过 folds / receipts / cuts 的原地投影", async () => {
+    const dir = makeTempDir();
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
+    const configPath = join(dir, "live-compact.jsonc");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        enabled: true,
+        allowSubAgents: true,
+        appendOnlyReasoningGuard: "on",
+      }),
+      "utf8",
+    );
+    const env = makeEnv(stateDir, dir);
+    const host = new MockHost({ configPath, models: [makeModel()] });
+    const history = [
+      userEntry("msg_u1", "read"),
+      assistantEntry("msg_a1", {
+        text: "ok",
+        tools: [
+          {
+            id: "call_proj",
+            name: "read",
+            input: { path: "big.txt" },
+            output: bigOutput("APPEND_ONLY_PAYLOAD", 20000),
+          },
+          {
+            id: "call_receipt",
+            name: "read",
+            input: { path: "small.txt" },
+            output: "receipt-original",
+          },
+        ],
+      }),
+      userEntry("msg_u2", "next"),
+    ];
+    host.registerSession("ses_reg_append_only", { history });
+
+    // 预置会触发 folds / receipts / cuts 的会话状态
+    const state = createEmptySessionState("ses_reg_append_only");
+    state.cuts = { call_proj: { cardText: "CUT_CARD_TEXT" } };
+    state.receipts = { call_receipt: "RECEIPT_TEXT" };
+    state.folds = [
+      {
+        firstSourceId: "msg_a1",
+        coveredSourceIds: ["msg_a1", "tool:call_proj"],
+        summaryText: "FOLD_SUMMARY_TEXT",
+        callId: "call_prev",
+        correction: false,
+        deleteOnly: false,
+      },
+    ];
+    saveSessionState(state, stateDir, { env });
+
+    const cleanup = await host.setup(createLiveCompactPlugin({ configPath, env }));
+    const event = await host.runContext("ses_reg_append_only");
+    const projectedJson = JSON.stringify(event.messages);
+    assert.ok(projectedJson.includes("APPEND_ONLY_PAYLOAD"), "原文不应被 cuts / folds 替换");
+    assert.ok(projectedJson.includes("receipt-original"), "工具结果不应被 receipts 替换");
+    assert.equal(projectedJson.includes("CUT_CARD_TEXT"), false);
+    assert.equal(projectedJson.includes("FOLD_SUMMARY_TEXT"), false);
+    assert.equal(projectedJson.includes("RECEIPT_TEXT"), false);
+    assert.equal(projectedJson.includes("<live_compact_notice>"), false, "appendOnly 时不应注入 notice");
+    await cleanup();
+  });
+});
+
+describe("审计回归：onIdle pruneShadow / modelCatalog 节流 / status 展示", () => {
+  test("onIdle 执行 L2 小切后按 shadowMaxMb 调用 pruneShadow 淘汰超限旧归档", async () => {
+    const dir = makeTempDir();
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
+    const configPath = join(dir, "live-compact.jsonc");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        enabled: true,
+        allowSubAgents: true,
+        shadowMaxMb: 0.06,
+        localCut: true,
+        localCutKeepRounds: 0,
+        localCutChunkMin: 400,
+        localCutMaxRewriteRatio: 0,
+      }),
+      "utf8",
+    );
+    const env = makeEnv(stateDir, dir);
+    const host = new MockHost({ configPath, models: [makeModel()] });
+    const output = bigOutput("PRUNE_SHADOW_PAYLOAD", 40000);
+    host.registerSession("ses_reg_prune", {
+      history: [
+        userEntry("msg_u1", "read big"),
+        assistantEntry("msg_a1", {
+          text: "ok",
+          tools: [{ id: "call_prune", name: "read", input: { path: "big.txt" }, output }],
+        }),
+        userEntry("msg_u2", "summarize"),
+      ],
+    });
+
+    // 预置另一会话的旧归档，使总占用超过 shadowMaxMb
+    const shadowPath = shadowRoot({ stateDir });
+    const old = rememberOriginal(
+      {
+        targetId: "ingress:call_old",
+        toolCallId: "ingress:call_old",
+        toolName: "read",
+        archiveKind: "ingress",
+        text: bigOutput("OLD_SESSION_ARCHIVE", 30000),
+      },
+      "ses_reg_prune_other",
+      shadowPath,
+    );
+    assert.equal(old.status, "stored");
+    assert.equal(existsSync(old.path), true);
+
+    const cleanup = await host.setup(createLiveCompactPlugin({ configPath, env }));
+    await host.runContext("ses_reg_prune");
+    await host.fireIdle("ses_reg_prune");
+
+    const state = readState("ses_reg_prune", stateDir, env);
+    assert.ok(state.cuts.call_prune, "应生成 L2 cut");
+    assert.equal(existsSync(old.path), false, "超出 shadowMaxMb 的旧会话归档应被 pruneShadow 淘汰");
+    assert.ok(
+      state.cuts.call_prune.backupPath && existsSync(state.cuts.call_prune.backupPath),
+      "当前会话的新归档应保留",
+    );
+    await cleanup();
+  });
+
+  test("modelCatalog 对未知模型在 MODEL_REFRESH_MS 内节流，不再每次请求都调用 ctx.model.list()", async () => {
+    const dir = makeTempDir();
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
+    const configPath = join(dir, "live-compact.jsonc");
+    writeFileSync(configPath, JSON.stringify({ enabled: true, allowSubAgents: true }), "utf8");
+    const env = makeEnv(stateDir, dir);
+    const listedModel = makeModel();
+    const host = new MockHost({ configPath, models: [listedModel] });
+    host.registerSession("ses_reg_unknown_model", {
+      model: makeSessionModel("unknown-model-x", "gateway"),
+      history: [userEntry("msg_u1", "hello"), assistantEntry("msg_a1", { text: "hi" })],
+    });
+    const cleanup = await host.setup(createLiveCompactPlugin({ configPath, env }));
+
+    await host.runContext("ses_reg_unknown_model");
+    assert.equal(host.modelListCalls, 1);
+    await host.runContext("ses_reg_unknown_model");
+    await host.runContext("ses_reg_unknown_model");
+    assert.equal(host.modelListCalls, 1, "未知模型在刷新窗口内不应每次请求都重调 model.list");
+
+    await sleep(300);
+    await host.runContext("ses_reg_unknown_model");
+    assert.equal(host.modelListCalls, 2, "超过刷新窗口后允许重新拉取");
+    await cleanup();
+  });
+
+  test("/live-compact status 展示 model.variant 与 cacheHitRate，缺失 sessionID 时抛出明确错误", async () => {
+    const dir = makeTempDir();
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
+    const configPath = join(dir, "live-compact.jsonc");
+    writeFileSync(configPath, JSON.stringify({ enabled: true, allowSubAgents: true }), "utf8");
+    const env = makeEnv(stateDir, dir);
+    const model = makeModel();
+    const host = new MockHost({ configPath, models: [model] });
+    host.registerSession("ses_reg_status_variant", {
+      model: makeSessionModel(model.id, model.providerID),
+      history: [userEntry("msg_u1", "hello"), assistantEntry("msg_a1", { text: "hi" })],
+    });
+    const cleanup = await host.setup(createLiveCompactPlugin({ configPath, env }));
+
+    host.emit({
+      id: "evt_status_usage",
+      type: "session.step.ended",
+      data: {
+        sessionID: "ses_reg_status_variant",
+        assistantMessageID: "msg_status_usage",
+        model: makeSessionModel(model.id, model.providerID),
+        tokens: { input: 400, output: 100, reasoning: 0, cache: { read: 3600, write: 0 } },
+        cost: 0,
+      },
+    });
+    await waitFor(
+      () => readState("ses_reg_status_variant", stateDir, env).lastUsage?.stepId === "msg_status_usage",
+    );
+
+    await host.runCommand("live-compact", "ses_reg_status_variant", "/live-compact status");
+    const feedback = host.feedback.at(-1).text;
+    assert.ok(feedback.includes("#low"), `status 应展示 model.variant，实际: ${feedback}`);
+    assert.ok(feedback.includes("缓存命中率：90.0%"), `status 应展示 cacheHitRate，实际: ${feedback}`);
+
+    const command = host.commands.get("live-compact");
+    await assert.rejects(
+      () => command.execute({ prompt: "/live-compact status" }),
+      /缺少有效的 sessionID/,
+    );
+    await assert.rejects(
+      () => command.execute({ sessionID: "   ", prompt: "/live-compact status" }),
+      /缺少有效的 sessionID/,
+    );
     await cleanup();
   });
 });

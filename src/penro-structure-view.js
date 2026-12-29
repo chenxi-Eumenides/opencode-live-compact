@@ -130,11 +130,12 @@ function render(content) {
     return content
       .map((block) => {
         if (block.type === 'text') return pretty(String(block.text ?? ''));
-        if (block.type === 'tool_call' || block.type === 'toolCall') {
+        if (block.type === 'tool_call' || block.type === 'toolCall' || block.type === 'tool-call') {
+          const args = block.arguments ?? block.input;
           const body =
-            typeof block.arguments === 'string'
-              ? pretty(block.arguments)
-              : JSON.stringify(block.arguments, null, 2);
+            typeof args === 'string'
+              ? pretty(args)
+              : JSON.stringify(args, null, 2);
           return `tool: ${block.name}\n${body}`;
         }
         return JSON.stringify(block, null, 2);
@@ -174,28 +175,4 @@ export function readable(content) {
       return `@@continued ${parts.length}\n` + parts.map((value) => JSON.stringify(value)).join('\n');
     })
     .join('\n');
-}
-export function recoverBody(view) {
-  const input = view.split('\n'),
-    lines = [];
-  for (let index = 0; index < input.length; index++) {
-    const marker = /^@@continued (\d+)$/.exec(input[index]);
-    if (!marker) {
-      lines.push(input[index]);
-      continue;
-    }
-    const count = Number(marker[1]);
-    lines.push(
-      input
-        .slice(index + 1, index + 1 + count)
-        .map((part) => JSON.parse(part))
-        .join(''),
-    );
-    index += count;
-  }
-  const marker = lines[0]?.match(/^@@json-layout (\[.*\])$/);
-  if (!marker) return lines.join('\n');
-  const gaps = new Map(JSON.parse(marker[1]));
-  const terms = lines.slice(1).join('\n').match(lex) ?? [];
-  return terms.map((term, index) => (gaps.get(index) ?? '') + term).join('') + (gaps.get(terms.length) ?? '');
 }

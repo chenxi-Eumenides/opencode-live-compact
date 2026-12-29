@@ -41,8 +41,13 @@ opencode plugin remove github:chenxi-Eumenides/opencode-live-compact
 ```bash
 git clone https://github.com/chenxi-Eumenides/opencode-live-compact.git
 cd opencode-live-compact
+# 方式 A：打包到仓库内 dist/opencode-live-compact.js（可自行复制到 ~/.config/opencode/plugins/）
+npm run build:bundle
+# 方式 B：一步打包并安装为独立单文件插件
 bun build ./src/index.js --target=bun --format=esm --outfile ~/.config/opencode/plugins/opencode-live-compact.js
 ```
+
+两种方式产物均为独立单文件：`npm run build:bundle` 输出到仓库内 `dist/opencode-live-compact.js`，可直接复制到 `~/.config/opencode/plugins/opencode-live-compact.js`；直接执行 `bun build ... --outfile ~/.config/opencode/plugins/opencode-live-compact.js` 则省去复制步骤。安装后不依赖开发目录中的多文件运行。
 
 安装完成后，在 OpenCode 会话中运行 `/live-compact status` 确认生效。
 
@@ -102,11 +107,11 @@ bun build ./src/index.js --target=bun --format=esm --outfile ~/.config/opencode/
 
 配置来源按优先级（低 → 高）自动合并：
 1. **内置默认值**
-2. **用户级配置文件**：`<OpenCode 配置目录>/live-compact.jsonc`（目录依次跟随 `ctx.paths.config` → OpenCode 宿主 `OPENCODE_CONFIG_DIR` → 插件所在 `plugins/` 上级目录 → `$XDG_CONFIG_HOME/opencode` 或 `~/.config/opencode`），修改后通过 `mtimeMs` 自动热重载，下一轮请求立即生效
+2. **用户级配置文件**：`<OpenCode 配置目录>/live-compact.jsonc`（配置目录依次取 `ctx.paths.config` / `ctx.config.dir` / `ctx.app.paths.config` → `OPENCODE_CONFIG_DIR` → 插件所在 `plugins/` 上级目录 → `$XDG_CONFIG_HOME/opencode` → `~/.config/opencode`），修改后通过 `mtimeMs` 自动热重载，下一轮请求立即生效
 3. **工作区项目级配置**：`<ctx.location.directory>/.opencode/live-compact.jsonc`（同样支持热重载）
 4. **OpenCode 插件运行时选项（`ctx.options`）**：在 `opencode.jsonc` 的 `"plugins"` 数组中通过 `{ "package": "<包名或本地插件目录>", "options": { ... } }` 直接传入（`models` 会与配置文件按规则键合并，亦支持 `options.configPath` 指定自定义配置文件）
 
-状态与 Shadow 归档目录（`stateDir`）默认跟随 OpenCode 状态目录：`<OpenCode 状态目录>/live-compact`（即 `ctx.paths.state/live-compact` 或 `$XDG_STATE_HOME/opencode/live-compact`，默认 `~/.local/state/opencode/live-compact`），可在配置或 `ctx.options.stateDir` 中覆盖。
+状态与 Shadow 归档目录（`stateDir`）默认跟随 OpenCode 状态目录：`<OpenCode 状态目录>/live-compact`。状态目录依次取 `ctx.paths.state` / `ctx.app.paths.state` → `ctx.paths.data` / `ctx.app.paths.data` 下的 `storage` → `$XDG_STATE_HOME/opencode` → `~/.local/state/opencode`，再拼接 `live-compact` 子目录；可在配置或 `ctx.options.stateDir` 中覆盖。
 
 ### 快速配置示例
 
@@ -151,14 +156,16 @@ bun build ./src/index.js --target=bun --format=esm --outfile ~/.config/opencode/
 
 ### 模型工具：`live_compact_context`
 
-插件向模型直接注册 `live_compact_context` 工具用于原文召回与阶段折叠：
+插件向模型直接注册 `live_compact_context` 工具用于原文召回与阶段折叠。工具 schema 明确暴露 4 个 `action`：`read`、`find`、`fold`、`status`：
 
 | `action` | 作用 | 示例参数 |
 | --- | --- | --- |
-| `read` | 按存档标识分页读取原文，支持 `ingress:<id>`、`cut:<id>`、`fold:<id>`、`fold:<id>:catalog`、`#L1-L120` 行号范围与 `charOffset` 长行续读 | `{"action":"read","target":"cut:call_123","offset":1,"limit":120}` |
+| `read` | 按存档标识分页读取原文，支持 `ingress:<id>`、`cut:<id>`、`fold:<id>`、`fold:<id>:catalog`、`fold:index`（列出全部折叠归档索引）、`#L1-L120` 行号范围；可直接粘贴 `[shadow:...]` 包装形式，并支持 `offset` / `limit` / `charOffset` 分页 | `{"action":"read","target":"cut:call_123","offset":1,"limit":120}` |
 | `find` | 在指定归档、全部归档或已完成消息分组中按字面关键词检索 | `{"action":"find","query":"TypeError","target":"ingress:call_123"}` |
-| `fold`（别名 `replace`） | 仅在收到 `<live_compact_notice>` 后单独调用，提交已完成阶段摘要 | `{"action":"fold","changes":[{"start_id":"r2","end_id":"r15","text":"..."}]}` |
+| `fold` | 仅在当前轮收到 `<live_compact_notice>` 后作为唯一工具调用，提交已完成阶段摘要；普通折叠省略 `correction` / `override`（显式传入 `false` 等价于省略） | `{"action":"fold","changes":[{"start_id":"r2","end_id":"r15","text":"..."}]}` |
 | `status` | 查看当前会话的模型命中规则、三层生效开关与统计信息 | `{"action":"status"}` |
+
+> 执行层内部保留 `replace` 作为 `fold` 的向后兼容别名，但未在工具 schema 中暴露，模型不应使用。
 
 ### 用户命令：`/live-compact`
 
@@ -168,10 +175,10 @@ bun build ./src/index.js --target=bun --format=esm --outfile ~/.config/opencode/
 | `/live-compact local-cut <on\|off\|default>` | 当前会话临时开启、关闭或恢复 L2 本地小切 |
 | `/live-compact ingress <on\|off\|default>` | 当前会话临时开启、关闭或恢复 L1 入站归档 |
 | `/live-compact fold <on\|off\|default>` | 当前会话临时开启、关闭或恢复 L3 阶段折叠 |
-| `/live-compact preset <latest\|paper-v1\|experimental>` | 切换 Penro Loop 策略预设（会重置旧的折叠授权与策略估计） |
+| `/live-compact preset <latest\|vnext\|paper-v1\|experimental>` | 切换 Penro Loop 策略预设（会重置旧的折叠授权与策略估计） |
 | `/live-compact freeze` / `unfreeze` | 冻结或解除冻结（冻结期间停止新增裁剪与折叠，已有归档仍可召回） |
 | `/live-compact disable` / `enable` | 关闭或重新启用当前会话的全部压缩 |
-| `/live-compact reset` | 清空当前会话的本地切点、折叠记录与临时覆写 |
+| `/live-compact reset` | 清除当前会话的临时覆写（`sessionOverrides`），恢复配置文件默认设置；不会删除已落盘的切点与折叠记录 |
 | `/live-compact help` | 显示命令用法 |
 
 ---
@@ -184,7 +191,7 @@ bun build ./src/index.js --target=bun --format=esm --outfile ~/.config/opencode/
 # 运行离线单元测试（无需网络，零模型消耗）
 npm test
 
-# 打包为单文件 ESM（需 Bun）
+# 打包为单文件 ESM（需 Bun），输出 dist/opencode-live-compact.js，可复制到 ~/.config/opencode/plugins/ 使用
 npm run build:bundle
 ```
 

@@ -32,7 +32,7 @@ import {
   selectCuts,
   textOf,
 } from "./plan.js";
-import { pinShadowSession, rememberOriginal, shadowRoot, shadowTarget } from "./shadow.js";
+import { pinShadowSession, pruneShadow, rememberOriginal, shadowRoot, shadowTarget } from "./shadow.js";
 import {
   applySessionProjectionToMessages,
   extractToolResultText,
@@ -231,25 +231,39 @@ function batchCost(items, accepted, maxRewriteRatio) {
   };
 }
 
+// 判断一条用户消息是否明显由插件自身注入（notice 或 /live-compact 反馈），
+// 避免回合中途执行命令时被误当作新的用户回合触发 controller.onUserTurn()。
+function isSyntheticPluginUserText(text) {
+  if (!text) return false;
+  const trimmed = text.trimStart();
+  if (trimmed.includes("<live_compact_notice>")) return true;
+  if (/^(?:\/live-compact\b|##\s*(?:Live Compact|`\/live-compact`))/i.test(trimmed)) return true;
+  if (
+    /^(?:✅\s*(?:已清除当前会话的所有覆写|当前会话\s+(?:preset|`(?:localCut|ingressOffload|stageFold)`))|❌\s*(?:用法：\/live-compact|未知子命令|多余参数|`\/live-compact\b)|🧊\s*已冻结当前会话|🔥\s*已解冻当前会话|⏸️\s*已停用当前会话的 Live Compact|▶️\s*已启用当前会话的 Live Compact)/u.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function lastUserIdOf(messages) {
   for (let index = (messages?.length ?? 0) - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message?.role !== "user") continue;
-    if (typeof message.id === "string" && message.id) return message.id;
     const text = textOf(message.content);
-    if (!text) return null;
-    return `sha256:${createHash("sha256").update(text).digest("hex").slice(0, 24)}`;
+    if (isSyntheticPluginUserText(text)) continue;
+    if (typeof message.id === "string" && message.id) return message.id;
+    // 纯图片/文件消息没有文本，回退到对内容做哈希，确保仍能识别用户回合变化。
+    const basis = text || JSON.stringify(message.content ?? null);
+    return `sha256:${createHash("sha256").update(basis).digest("hex").slice(0, 24)}`;
   }
   return null;
 }
 
 function appendSystemInstructions(event, controller) {
-  const contract =
-    typeof controller?.fidelityContract === "string" && controller.fidelityContract
-      ? controller.fidelityContract
-      : controller?.tier?.fidelityContract === true
-        ? fidelityContract
-        : "";
+  const contract = controller?.tier?.fidelityContract === true ? fidelityContract : "";
   const lines = [
     INSTRUCTION_TAG,
     "Earlier tool outputs may have been archived behind [shadow:ingress:...], [shadow:cut:...] or [shadow:fold:...] markers.",
@@ -302,7 +316,15 @@ const MODULE_DIR = dirname(MODULE_FILE);
 const MODULE_CODE_STAMP = (() => {
   const targets = [
     ["self", MODULE_FILE],
-    ...["index.js", "penro-session.js", "penro-fold.js", "projection.js", "plan.js"].map(
+    ...[
+      "index.js",
+      "penro-session.js",
+      "penro-fold.js",
+      "projection.js",
+      "plan.js",
+      "penro-policy.js",
+      "penro-estimators.js",
+    ].map(
       (name) => [name, resolvePath(MODULE_DIR, name)],
     ),
   ];
@@ -453,6 +475,11 @@ export function createLiveCompactPlugin(options = {}) {
         return entry;
       }
 
+      // 跨 await 存活校验：会话被删除或被新 entry 替换后禁止继续写状态/落盘。
+      function isEntryAlive(sessionID, entry) {
+        return sessions.get(sessionID) === entry && !pool.deletedSessions.has(sessionID);
+      }
+
       function shouldHandleEventForSession(sessionID) {
         const existing = sessions.get(sessionID);
         if (
@@ -530,7 +557,10 @@ export function createLiveCompactPlugin(options = {}) {
       // -----------------------------------------------------------------------
       const modelCatalog = (() => {
         let cached = null;
+        let hasFetched = false;
+        let emptyRetries = 0;
         let lastFetch = 0;
+        let inflight = null;
 
         const extractModels = (raw) => {
           if (Array.isArray(raw)) return raw;
@@ -552,23 +582,39 @@ export function createLiveCompactPlugin(options = {}) {
           });
         };
 
-        const refresh = async () => {
-          if (typeof ctx.model?.list !== "function") return;
-          try {
-            const raw = await ctx.model.list();
-            const list = extractModels(raw);
-            if (list) cached = list;
-            else {
-              logEvent(
-                { event: "model_catalog", result: "unexpected_shape", rawType: typeof raw },
-                baseTelemetry,
-              );
+        const refresh = () => {
+          if (typeof ctx.model?.list !== "function") return Promise.resolve();
+          if (inflight) return inflight;
+          inflight = (async () => {
+            try {
+              const raw = await ctx.model.list();
+              const list = extractModels(raw);
+              // 启动阶段若返回空列表，允许有限次重试（最多 3 次），之后仍受 MODEL_REFRESH_MS 节流。
+              if (list && list.length > 0) {
+                cached = list;
+                emptyRetries = 0;
+              } else if (list) {
+                cached = null;
+                emptyRetries += 1;
+              } else {
+                emptyRetries = 3;
+                logEvent(
+                  { event: "model_catalog", result: "unexpected_shape", rawType: typeof raw },
+                  baseTelemetry,
+                );
+              }
+              hasFetched = true;
+              lastFetch = Date.now();
+            } catch (error) {
+              hasFetched = true;
+              emptyRetries = 3;
+              lastFetch = Date.now();
+              logError("ctx.model.list() 调用失败", error, baseTelemetry);
             }
-            lastFetch = Date.now();
-          } catch (error) {
-            lastFetch = Date.now();
-            logError("ctx.model.list() 调用失败", error, baseTelemetry);
-          }
+          })().finally(() => {
+            inflight = null;
+          });
+          return inflight;
         };
 
         return {
@@ -577,9 +623,13 @@ export function createLiveCompactPlugin(options = {}) {
             if (!ref) return undefined;
             const hit = findModel(cached, ref);
             if (hit) return hit;
-            // 缓存未命中或从未刷新：立即重新拉取一次（容忍宿主 model.transform 的加载竞态）。
+            // 缓存未命中或从未刷新：受 MODEL_REFRESH_MS 节流重新拉取（并发调用共享 inflight）。
             const now = Date.now();
-            if (cached === null || now - lastFetch >= MODEL_REFRESH_MS || !hit) {
+            if (
+              !hasFetched ||
+              (cached === null && emptyRetries > 0 && emptyRetries < 3) ||
+              now - lastFetch >= MODEL_REFRESH_MS
+            ) {
               await refresh();
               const retry = findModel(cached, ref);
               if (retry) return retry;
@@ -736,9 +786,6 @@ export function createLiveCompactPlugin(options = {}) {
           debug: resolvedEffective.debug === true,
           stateDir,
           logMaxKb: resolvedEffective.logMaxKb,
-          ...(resolvedEffective.shadowMaxMb !== undefined
-            ? { shadowMaxMb: resolvedEffective.shadowMaxMb }
-            : {}),
         });
       }
 
@@ -784,6 +831,7 @@ export function createLiveCompactPlugin(options = {}) {
         const state = entry.state;
         const controller = entry.controller;
         const stats = controller?.stats ? { ...controller.stats } : {};
+        const cacheHitRate = stats.input > 0 ? stats.cached / stats.input : undefined;
         return {
           sessionId: sessionID,
           model: modelRef ?? state.lastModelRef ?? null,
@@ -797,8 +845,8 @@ export function createLiveCompactPlugin(options = {}) {
           enabled: effective.enabled !== false,
           frozen: effective.frozen === true || state.sessionOverrides?.frozen === true,
           effective: { ...effective },
-          effectiveConfig: { ...effective },
           overrides: { ...(state.sessionOverrides ?? {}) },
+          cacheHitRate,
           state,
           controller: {
             settings: controller?.settings ? { ...controller.settings } : {},
@@ -840,6 +888,7 @@ export function createLiveCompactPlugin(options = {}) {
           const entry = claimSessionOwnership(ensureSession(sessionID, null));
           const modelRef =
             normalizeModelRef(entry.state.lastModelRef) ?? (await sessionModelOf(sessionID));
+          if (!isEntryAlive(sessionID, entry)) return;
           if (modelRef) entry.state.lastModelRef = modelRef;
           const resolved = resolveEntryEffective(entry, modelRef);
           const effective = resolved.effective;
@@ -847,6 +896,7 @@ export function createLiveCompactPlugin(options = {}) {
           syncPaths(entry, effective);
 
           const isSub = await isSubAgent(sessionID);
+          if (!isEntryAlive(sessionID, entry)) return;
           if (isSub && effective.allowSubAgents === false) {
             logDebug({ event: "ingress", result: "subagent_skipped", sessionID }, telemetry);
             return;
@@ -868,6 +918,7 @@ export function createLiveCompactPlugin(options = {}) {
           if (!extracted.text) return;
 
           const modelInfo = await modelCatalog.get(modelRef);
+          if (!isEntryAlive(sessionID, entry)) return;
           entry.controller.configure({
             modelRef,
             modelInfo,
@@ -903,6 +954,7 @@ export function createLiveCompactPlugin(options = {}) {
             room: entry.controller.room,
             guarded: () => true,
             fullOutputPath,
+            ...telemetry,
           });
 
           if (!offloaded) {
@@ -921,6 +973,7 @@ export function createLiveCompactPlugin(options = {}) {
           }
 
           event.result = replaceExecuteAfterResult(event.result, offloaded.preview);
+          if (!isEntryAlive(sessionID, entry)) return;
           persistEntry(entry, effective);
           logEvent(
             {
@@ -959,21 +1012,28 @@ export function createLiveCompactPlugin(options = {}) {
             normalizeModelRef(event.model) ??
             normalizeModelRef(state.lastModelRef) ??
             (await sessionModelOf(sessionID));
+          if (!isEntryAlive(sessionID, entry)) return;
           if (modelRef) state.lastModelRef = modelRef;
           if (modelRef) entry.effectiveModelRef = modelRef;
 
           const resolved = resolveEntryEffective(entry, modelRef);
           const effective = resolved.effective;
           telemetry = telemetryOf(effective);
+          if (effective.enabled === false) {
+            logDebug({ event: "context", result: "disabled", sessionID }, telemetry);
+            return;
+          }
           syncPaths(entry, effective);
 
           const isSub = await isSubAgent(sessionID);
+          if (!isEntryAlive(sessionID, entry)) return;
           if (isSub && effective.allowSubAgents === false) {
             logDebug({ event: "context", result: "subagent_skipped", sessionID }, telemetry);
             return;
           }
 
           const modelInfo = await modelCatalog.get(modelRef);
+          if (!isEntryAlive(sessionID, entry)) return;
           const guardModel = mergeModel(modelRef, modelInfo);
           const paused = sessionPaused(state, effective);
           const appendOnly = appendOnlyReason(
@@ -983,16 +1043,20 @@ export function createLiveCompactPlugin(options = {}) {
           );
           const controller = entry.controller;
 
-          // 步骤 A：系统提示注入（未彻底停用时注入；已含标记则跳过）
-          if (effective.enabled !== false) {
-            appendSystemInstructions(event, controller);
+          // 步骤 B：应用已落盘的 L3 folds + receipts + L2 cuts（appendOnly 时跳过原地改写，
+          // 保护签名推理重放一致性）。
+          let projected = {
+            messages: event.messages,
+            appliedCuts: 0,
+            appliedFolds: 0,
+            appliedReceipts: 0,
+          };
+          if (!appendOnly) {
+            projected = applySessionProjectionToMessages(event.messages, state, {
+              applyLocalCut: effective.localCut === true,
+            });
+            event.messages.splice(0, event.messages.length, ...projected.messages);
           }
-
-          // 步骤 B：应用已落盘的 L3 folds + receipts + L2 cuts
-          const projected = applySessionProjectionToMessages(event.messages, state, {
-            applyLocalCut: effective.localCut === true && !appendOnly,
-          });
-          event.messages.splice(0, event.messages.length, ...projected.messages);
 
           const items = toPenroProjectionFromMessages(event.messages);
           const latestTokens = estimateItemsTokens(items);
@@ -1002,6 +1066,9 @@ export function createLiveCompactPlugin(options = {}) {
             effectiveConfig: effective,
             latestTokens,
           });
+
+          // 步骤 A：系统提示注入（在 controller.configure 之后执行，确保首轮/切模型即拿到 fidelityContract）
+          appendSystemInstructions(event, controller);
 
           // 步骤 C：L3 Penro 经济折叠邀请
           let noticeDelivered = false;
@@ -1065,17 +1132,24 @@ export function createLiveCompactPlugin(options = {}) {
           if (!sessionID) return;
           const entry = claimSessionOwnership(ensureSession(sessionID, null));
           const state = entry.state;
+          const startCompactionCount = state.compactionCount ?? 0;
           const modelRef =
             normalizeModelRef(state.lastModelRef) ?? (await sessionModelOf(sessionID));
+          if (!isEntryAlive(sessionID, entry)) return;
           if (modelRef) state.lastModelRef = modelRef;
           if (modelRef) entry.effectiveModelRef = modelRef;
 
           const resolved = resolveEntryEffective(entry, modelRef);
           const effective = resolved.effective;
           telemetry = telemetryOf(effective);
+          if (effective.enabled === false) {
+            logDebug({ event: "local_cut", result: "disabled", sessionID }, telemetry);
+            return;
+          }
           syncPaths(entry, effective);
 
           const isSub = await isSubAgent(sessionID);
+          if (!isEntryAlive(sessionID, entry)) return;
           if (isSub && effective.allowSubAgents === false) {
             logDebug({ event: "local_cut", result: "subagent_skipped", sessionID }, telemetry);
             return;
@@ -1099,8 +1173,23 @@ export function createLiveCompactPlugin(options = {}) {
           }
 
           const modelInfo = await modelCatalog.get(modelRef);
+          if (!isEntryAlive(sessionID, entry)) return;
           const guardModel = mergeModel(modelRef, modelInfo);
           const history = await readHistory(sessionID);
+          if (!isEntryAlive(sessionID, entry)) return;
+          if ((state.compactionCount ?? 0) !== startCompactionCount) {
+            logDebug(
+              {
+                event: "local_cut",
+                result: "stale_after_native_compaction",
+                sessionID,
+                startCompactionCount,
+                compactionCount: state.compactionCount ?? 0,
+              },
+              telemetry,
+            );
+            return;
+          }
           const appendOnly = appendOnlyReason(
             effective.appendOnlyReasoningGuard,
             guardModel,
@@ -1216,7 +1305,11 @@ export function createLiveCompactPlugin(options = {}) {
                 },
                 sessionID,
                 entry.shadowPath,
-                { deferPrune: true },
+                {
+                  deferPrune: true,
+                  shadowMaxBytes: shadowMaxBytesOf(effective),
+                  ...telemetry,
+                },
               ),
             requireBackup,
           );
@@ -1272,16 +1365,27 @@ export function createLiveCompactPlugin(options = {}) {
             tokens: cut.tokens,
             cardTokens: cut.cardTokens,
           }));
-          if (typeof entry.controller.onLocalPrune === "function") {
-            entry.controller.onLocalPrune(cutRecords, items);
-          } else {
-            entry.controller.invalidateProjection();
-            entry.controller.stats.cuts += accepted.length;
-            entry.controller.stats.saved += saved;
-            entry.controller.policy?.onLocalWorkPruned?.("done", totalTokens, saved);
-          }
+          entry.controller.onLocalPrune(cutRecords, items);
 
+          if (!isEntryAlive(sessionID, entry)) return;
+          if ((state.compactionCount ?? 0) !== startCompactionCount) {
+            logDebug(
+              {
+                event: "local_cut",
+                result: "stale_after_native_compaction",
+                sessionID,
+                startCompactionCount,
+                compactionCount: state.compactionCount ?? 0,
+              },
+              telemetry,
+            );
+            return;
+          }
           persistEntry(entry, effective);
+          pruneShadow(entry.shadowPath, sessionID, undefined, {
+            shadowMaxBytes: shadowMaxBytesOf(effective),
+            ...telemetry,
+          });
           logEvent(
             {
               event: "local_cut",
@@ -1344,15 +1448,21 @@ export function createLiveCompactPlugin(options = {}) {
           normalizeModelRef(data.model) ??
           normalizeModelRef(state.lastModelRef) ??
           (await sessionModelOf(sessionID));
+        if (!isEntryAlive(sessionID, entry)) return;
         if (modelRef) state.lastModelRef = modelRef;
         if (modelRef) entry.effectiveModelRef = modelRef;
 
         const resolved = resolveEntryEffective(entry, modelRef);
         const effective = resolved.effective;
         telemetry = telemetryOf(effective);
+        if (effective.enabled === false) {
+          logDebug({ event: "usage", result: "disabled", sessionID, stepId: assistantMessageID }, telemetry);
+          return;
+        }
         syncPaths(entry, effective);
 
         const isSub = await isSubAgent(sessionID);
+        if (!isEntryAlive(sessionID, entry)) return;
         if (isSub && effective.allowSubAgents === false) {
           logDebug({ event: "usage", result: "subagent_skipped", sessionID }, telemetry);
           return;
@@ -1367,14 +1477,6 @@ export function createLiveCompactPlugin(options = {}) {
           return;
         }
 
-        const modelInfo = await modelCatalog.get(modelRef);
-        entry.controller.configure({
-          modelRef,
-          modelInfo,
-          effectiveConfig: effective,
-          latestTokens: entry.controller.latest || undefined,
-        });
-
         const input = numberOrZero(tokens.input);
         const outputRaw = numberOrZero(tokens.output);
         const reasoning = numberOrZero(tokens.reasoning);
@@ -1382,6 +1484,30 @@ export function createLiveCompactPlugin(options = {}) {
         const cacheWrite = numberOrZero(tokens.cache?.write ?? tokens.cacheWrite);
         const totalInput = input + cacheRead + cacheWrite;
         const output = outputRaw + reasoning;
+
+        // 中断/失败且无任何输入的步不覆盖 latest，也不写入用量统计。
+        if (["aborted", "error"].includes(data.finish) && totalInput === 0) {
+          logDebug(
+            {
+              event: "usage",
+              result: "skipped_empty_error_step",
+              sessionID,
+              stepId: assistantMessageID,
+              finish: data.finish,
+            },
+            telemetry,
+          );
+          return;
+        }
+
+        const modelInfo = await modelCatalog.get(modelRef);
+        if (!isEntryAlive(sessionID, entry)) return;
+        entry.controller.configure({
+          modelRef,
+          modelInfo,
+          effectiveConfig: effective,
+          latestTokens: entry.controller.latest || undefined,
+        });
 
         let estimatedCost = 0;
         const hostCost = Number(data.cost ?? 0);
@@ -1470,11 +1596,16 @@ export function createLiveCompactPlugin(options = {}) {
           normalizeModelRef(data.model) ??
           normalizeModelRef(state.lastModelRef) ??
           (await sessionModelOf(sessionID));
+        if (!isEntryAlive(sessionID, entry)) return;
         if (modelRef) state.lastModelRef = modelRef;
 
         const resolved = resolveEntryEffective(entry, modelRef);
         const effective = resolved.effective;
         telemetry = telemetryOf(effective);
+        if (effective.enabled === false) {
+          logDebug({ event: "native_compaction", result: "disabled", sessionID }, telemetry);
+          return;
+        }
         syncPaths(entry, effective);
 
         state.compactionCount =
@@ -1591,6 +1722,7 @@ export function createLiveCompactPlugin(options = {}) {
         const entry = claimSessionOwnership(ensureSession(sessionID, null));
         const state = entry.state;
         const modelRef = await currentModelRef(entry);
+        if (!isEntryAlive(sessionID, entry)) throw new Error("会话已删除或已被替换");
         if (modelRef) state.lastModelRef = modelRef;
         if (modelRef) entry.effectiveModelRef = modelRef;
 
@@ -1600,6 +1732,7 @@ export function createLiveCompactPlugin(options = {}) {
         syncPaths(entry, effective);
 
         const modelInfo = await modelCatalog.get(modelRef);
+        if (!isEntryAlive(sessionID, entry)) throw new Error("会话已删除或已被替换");
         entry.controller.configure({
           modelRef,
           modelInfo,
@@ -1609,8 +1742,15 @@ export function createLiveCompactPlugin(options = {}) {
 
         const isSub = await isSubAgent(sessionID);
         const history = await readHistory(sessionID);
+        if (!isEntryAlive(sessionID, entry)) throw new Error("会话已删除或已被替换");
+        const guardModel = mergeModel(modelRef, modelInfo);
+        const appendOnly = appendOnlyReason(
+          effective.appendOnlyReasoningGuard,
+          guardModel,
+          guardMessagesFromHistory(history),
+        );
         let items = toPenroProjectionFromHistory(history, state, {
-          applyLocalCut: effective.localCut === true,
+          applyLocalCut: effective.localCut === true && !appendOnly,
         });
         const write = action === "fold" || action === "replace";
 
@@ -1632,8 +1772,9 @@ export function createLiveCompactPlugin(options = {}) {
           const currentFoldItem = items[items.length - 1];
           const historyPrefixKey = prefixKey(groupsOf(historyPrefix));
           if (historyPrefixKey !== activeGrant.key) {
+            const callId = toolCtx?.id ?? toolCtx?.callID ?? toolCtx?.toolCallId ?? null;
             const tailMatches =
-              itemContainsToolCall(currentFoldItem, toolCtx?.id ?? toolCtx?.callID ?? null) &&
+              itemContainsToolCall(currentFoldItem, callId) &&
               (historyPrefix[historyPrefix.length - 1]?.sourceId ?? null) ===
                 snap.lastItemSourceId &&
               lastUserSourceIdOfItems(historyPrefix) === snap.lastUserSourceId;
@@ -1657,12 +1798,6 @@ export function createLiveCompactPlugin(options = {}) {
         }
 
         const paused = sessionPaused(state, effective);
-        const guardModel = mergeModel(modelRef, modelInfo);
-        const appendOnly = appendOnlyReason(
-          effective.appendOnlyReasoningGuard,
-          guardModel,
-          guardMessagesFromHistory(history),
-        );
         const blocked = blockedReasonFor({
           state,
           effective,
@@ -1709,6 +1844,7 @@ export function createLiveCompactPlugin(options = {}) {
       // 命令处理器
       // -----------------------------------------------------------------------
       const feedbackShapes = [];
+      let preferredShapeIndex = 0;
       async function sendFeedback(sessionID, text) {
         const synthetic = ctx.session?.synthetic;
         if (typeof synthetic !== "function") {
@@ -1729,9 +1865,13 @@ export function createLiveCompactPlugin(options = {}) {
           );
         }
         let lastError;
-        for (let index = 0; index < feedbackShapes.length; index += 1) {
+        const shapeCount = feedbackShapes.length;
+        for (let attempt = 0; attempt < shapeCount; attempt += 1) {
+          const index = (preferredShapeIndex + attempt) % shapeCount;
           try {
-            return await feedbackShapes[index](sessionID, text);
+            const result = await feedbackShapes[index](sessionID, text);
+            preferredShapeIndex = index;
+            return result;
           } catch (error) {
             lastError = error;
             logEvent(
@@ -1743,10 +1883,6 @@ export function createLiveCompactPlugin(options = {}) {
               },
               baseTelemetry,
             );
-            if (index < feedbackShapes.length - 1) {
-              // 兼容宿主参数形状差异：仅当当前形状调用抛错时尝试下一个形状。
-              continue;
-            }
           }
         }
         logEvent(
@@ -1766,6 +1902,7 @@ export function createLiveCompactPlugin(options = {}) {
       function syncControllerWithEffective(entry, effective, telemetry) {
         const controller = entry.controller;
         const preset = effective.preset;
+        entry.noticeSnapshot = null;
         try {
           if (preset && controller.settings?.preset !== preset) {
             controller.setPreset(preset);
@@ -1788,7 +1925,7 @@ export function createLiveCompactPlugin(options = {}) {
       }
 
       async function setSessionOverrides(sessionID, overrides) {
-        const entry = ensureSession(sessionID, null);
+        const entry = claimSessionOwnership(ensureSession(sessionID, null));
         const next = isPlainObject(overrides) ? { ...overrides } : {};
         entry.state.sessionOverrides = next;
         const modelRef = await currentModelRef(entry);
@@ -1883,7 +2020,6 @@ export function createLiveCompactPlugin(options = {}) {
             setSessionOverrides,
             clearOverrides,
             getStatusReport: commandStatusReport,
-            buildStatusReport: commandStatusReport,
           });
           const registration = await ctx.command.transform((editor) => {
             if (typeof editor.add === "function") editor.add(command);

@@ -1,6 +1,7 @@
 // Derived from Penro Loop by Xiangjin Xie. Apache-2.0, see NOTICE and LICENSE.
 // OpenCode owns the log. Only return native drafts at a completed boundary.
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import {
   checkpoint,
   checkpointId,
@@ -16,8 +17,6 @@ import {
   safeFoldGroups,
 } from "./penro-policy.js";
 import { RECALL_MAX_BYTES, rememberOriginal, sha256 } from "./shadow.js";
-
-export { checkpoint } from "./penro-directory.js";
 
 // OpenCode V2 投影里的工具调用分片可能是 toolCall（规范投影）或 tool-call/tool_call（宿主原始形态）。
 const TOOL_CALL_TYPES = new Set(["toolCall", "tool_call", "tool-call"]);
@@ -368,7 +367,9 @@ export function groupsOf(items, log) {
       pending.size === 0 &&
       ids.every(Boolean) &&
       messages.every(
-        (m) => Array.isArray(m.content) && !m.content.some((b) => b.type === "image"),
+        (m) =>
+          Array.isArray(m.content) &&
+          !m.content.some((b) => b.type === "image" || b.type === "media" || b.type === "file"),
       );
     const kind = message.role === "user" ? "user" : checkpointId(message) ? "summary" : "work";
     const tokens = messages.reduce(
@@ -409,7 +410,7 @@ export function groupsOf(items, log) {
   return groups;
 }
 
-export const activeUser = (groups) => groups.findLast((g) => g.kind === "user")?.id;
+const activeUser = (groups) => groups.findLast((g) => g.kind === "user")?.id;
 
 export function soloCall(groups, callId, completed = false) {
   const group = groups.at(-1);
@@ -738,7 +739,7 @@ export function makeGrant(groups, decision, tier, prior, log, est) {
 
 // groupsOf prefixes OpenCode source IDs with r or x. Accept the legacy six-digit
 // and UUID/fixture ID forms as well as OpenCode message IDs (msg_...).
-const rangeEndpoint = /^[rx][A-Za-z0-9_@.-]{1,240}$/;
+const rangeEndpoint = /^[rx][A-Za-z0-9_@.:-]{1,240}$/;
 
 function normalizeRange(change) {
   if (typeof change?.start_id !== "string" || !change.start_id.includes("..")) return change;
@@ -980,49 +981,42 @@ export function archivePlans(plans, { sessionId, shadowPath, shadowMaxBytes } = 
     Number.isFinite(shadowMaxBytes) && shadowMaxBytes >= 1
       ? { shadowMaxBytes: Math.floor(shadowMaxBytes) }
       : {};
-  for (const plan of plans) {
-    const { target, messages } = plan;
-    const text = JSON.stringify(messages);
-    const result = rememberOriginal(
-      {
-        targetId: target,
-        toolCallId: target,
-        toolName: "live_compact_context",
-        archiveKind: "fold",
-        text,
-      },
-      sessionId,
-      shadowPath,
-      shadowOptions,
-    );
-    if (result.status !== "stored") throw Error("Shadow backup is full or unavailable");
-    plan.checksum = sha256(text);
-    delete plan.messages;
+  const created = [];
+  try {
+    for (const plan of plans) {
+      const { target, messages } = plan;
+      const text = JSON.stringify(messages);
+      const result = rememberOriginal(
+        {
+          targetId: target,
+          toolCallId: target,
+          toolName: "live_compact_context",
+          archiveKind: "fold",
+          text,
+        },
+        sessionId,
+        shadowPath,
+        shadowOptions,
+      );
+      if (result.status !== "stored") throw Error("Shadow backup is full or unavailable");
+      created.push(result.path);
+      plan.checksum = sha256(text);
+      delete plan.messages;
+    }
+  } catch (error) {
+    // 删除本次新建的归档文件，避免失败时留下幽灵归档。
+    for (const path of created) {
+      try {
+        rmSync(path, { force: true });
+        rmSync(path.replace(/\.txt$/, ".meta.json"), { force: true });
+      } catch {
+        // 清理是尽力而为，不掩盖原始错误。
+      }
+    }
+    throw error;
   }
 }
 
 // Compare the complete visible prefix, including intervening users, before commit.
 export const prefixKey = (groups) =>
   sha256(JSON.stringify(groups.map((g) => [g.ids, g.messages])));
-
-export function foldDrafts(plans, groups) {
-  // Recheck the final projection, including the newly completed tool result.
-  // Each source must belong exclusively to the groups validated at queue time.
-  const planned = new Set(plans.flatMap((plan) => plan.groupIds));
-  const targets = new Set(plans.flatMap((plan) => plan.ids));
-  for (const group of groups) {
-    if (group.ids.some((id) => targets.has(id)) && !planned.delete(group.id))
-      throw Error("Protected fold source");
-  }
-  if (planned.size) throw Error("Stale fold source");
-  return plans.flatMap((plan) =>
-    plan.ids.map((targetId, index) => ({
-      type: "context_edit",
-      targetId,
-      replacement:
-        index === 0 && plan.summary !== null
-          ? { content: [{ type: "text", text: plan.summary }] }
-          : null,
-    })),
-  );
-}

@@ -2,7 +2,6 @@
 // Apache-2.0 portions by Xiangjin Xie. See NOTICE and LICENSE.
 // 适配 OpenCode V2：去掉 pi-compaction 依赖，补齐跨进程序列化/恢复与立即 commitFoldNow。
 import { basename } from "node:path";
-import { failedCalls, readTargets } from "./penro-read-targets.js";
 import { DEFAULT_ACTIVE_WORK_HYSTERESIS, resolvePreset } from "./penro-presets.js";
 import { verifyFold } from "./shadow.js";
 import {
@@ -23,7 +22,7 @@ import {
   prefixKey,
   soloCall,
 } from "./penro-fold.js";
-import { estimateTokens, textOf } from "./plan.js";
+import { estimateTokens } from "./plan.js";
 
 export const PAUSED =
   "Stage fold paused after repeated rejections. Do not retry fold. Continue the task normally.";
@@ -51,7 +50,7 @@ const isPlainObject = (value) =>
 /**
  * 预留 token：auto 时取 min(16384, floor(contextWindow / 2))；显式非负整数原样使用。
  */
-export function computeReserveTokens(contextWindow, configReserve = "auto") {
+function computeReserveTokens(contextWindow, configReserve = "auto") {
   const window =
     Number.isFinite(contextWindow) && contextWindow > 0 ? Math.floor(contextWindow) : 200000;
   if (Number.isSafeInteger(configReserve) && configReserve >= 0) return configReserve;
@@ -61,7 +60,7 @@ export function computeReserveTokens(contextWindow, configReserve = "auto") {
 /**
  * 剩余可压缩空间（room）。缺少有效窗口/预留/最新用量时返回 0。
  */
-export function computeCompactionRoom(contextWindow, reserve, latestTokens) {
+function computeCompactionRoom(contextWindow, reserve, latestTokens) {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 0;
   if (!Number.isFinite(reserve) || reserve < 0) return 0;
   if (!Number.isSafeInteger(latestTokens) || latestTokens < 0) return 0;
@@ -88,14 +87,6 @@ function contextWindowOf(modelInfo) {
   if (values.length) return Math.min(...values);
   const fallback = Number(modelInfo?.contextWindow);
   return Number.isFinite(fallback) && fallback > 0 ? fallback : 200000;
-}
-
-const TOOL_CALL_TYPES = new Set(["toolCall", "tool_call", "tool-call"]);
-const callArgs = (call) => call?.arguments ?? call?.input ?? {};
-
-function toolCallsOf(message) {
-  if (!Array.isArray(message?.content)) return [];
-  return message.content.filter((block) => block && TOOL_CALL_TYPES.has(block.type));
 }
 
 // Capture only immutable identifiers and restrictions. The live grant is
@@ -241,7 +232,8 @@ function restorePolicy(snapshotPolicy, log) {
       }
       policy.est.prevLatest = Number.isFinite(est.prevLatest) ? est.prevLatest : undefined;
       if (Array.isArray(est.deltas)) {
-        policy.est.deltas = est.deltas.filter((value) => Number.isFinite(value));
+        const deltas = est.deltas.filter((value) => Number.isFinite(value));
+        if (deltas.length > 0) policy.est.deltas = deltas;
       }
     }
     for (const key of POLICY_NUMBER_FIELDS) {
@@ -290,6 +282,7 @@ export class PenroSessionController {
   stats = { ...EMPTY_STATS };
   lastRead = new Map();
   latest = 0;
+  lastObservedStep = -1;
 
   constructor(settings = {}, log) {
     const preset = resolvePreset(settings?.preset ?? "latest");
@@ -303,7 +296,7 @@ export class PenroSessionController {
     if (preset === this.settings.preset) return;
     this.settings.preset = preset;
     this.invalidate();
-    this.policy = this.proposed = undefined;
+    this.policy = undefined;
     this.steps = 0;
     this.resetRejections();
     this.pending.clear();
@@ -403,7 +396,7 @@ export class PenroSessionController {
   // An L2 edit revokes the current projection, but the next request must
   // still be restricted to the fingerprints of the original invitation.
   invalidateProjection() {
-    this.grant = this.intent = undefined;
+    this.grant = undefined;
     this.noticeDelivered = false;
   }
 
@@ -446,7 +439,6 @@ export class PenroSessionController {
   }
 
   onUserTurn() {
-    this.prepared = undefined;
     this.invalidate();
     this.resetIgnores();
     this.strikes = 0;
@@ -461,11 +453,9 @@ export class PenroSessionController {
   }
 
   onNativeCompacted() {
-    this.prepared = undefined;
     this.stats.native++;
     this.receipts.clear();
     this.invalidate();
-    this.proposed = undefined;
     this.latest = 0;
     this.resetRejections();
     this.policy?.resetStepBaseline();
@@ -531,19 +521,6 @@ export class PenroSessionController {
     if (this.policy.onReuseObserved(this.policy.getReuseTau(), true) !== false) this.stats.miss++;
   }
 
-  // 只累计宿主上报的 token；OpenCode 的 cost 可能恒为 0，估算成本由 observeStepUsage 接收。
-  recordUsage(message) {
-    const usage = message?.tokens ?? message?.usage;
-    if (!usage || ["aborted", "error"].includes(message?.finish ?? message?.stopReason)) return;
-    const cached = Number(usage.cache?.read ?? usage.cacheRead ?? usage.cachedInput ?? usage.cached ?? 0);
-    const cacheWrite = Number(usage.cache?.write ?? usage.cacheWrite ?? 0);
-    const input = Number(usage.input ?? 0) + cached + cacheWrite;
-    if (!Number.isSafeInteger(input) || input < cached) return;
-    this.stats.input += input;
-    this.stats.cached += cached;
-    this.stats.peak = Math.max(this.stats.peak, input);
-  }
-
   /**
    * 记录一次请求/步的用量：推进 latest、stats.* 与 policy 的步数/观察。
    * input 为总输入 tokens（含缓存读取与缓存写入）。
@@ -560,9 +537,13 @@ export class PenroSessionController {
       this.stats.estimatedCost += estimatedCost;
     }
     this.steps++;
+    this.expireOffloads();
     const readHardCap =
       this.policy?.cfg?.readHardCapTokens ?? POLICY_PRIORS.DEFAULT_READ_HARD_CAP;
-    if (this.policy?.est) this.policy.est.observeStep(totalInput, readHardCap);
+    if (this.policy?.est) {
+      this.policy.est.observeStep(totalInput, readHardCap);
+      this.lastObservedStep = this.steps;
+    }
     void output; // output 由调用方写入 sessionState.lastUsage
     return this;
   }
@@ -586,120 +567,6 @@ export class PenroSessionController {
     }
   }
 
-  observe(message, results = [], root, entryId) {
-    const failed = failedCalls(results);
-    const calls = toolCallsOf(message);
-    const contextCalls = calls.filter((c) => c.name === "live_compact_context");
-    const rejected = contextCalls.some(
-      (c) => failed.has(c.id) && ["fold", "replace"].includes(callArgs(c).action),
-    );
-    const anchor = entryId && "r" + entryId;
-    // OpenCode 也可能在工具执行前返回 schema 错误。
-    if (this.grant && rejected) {
-      this.rejectAttempt("Invalid fold arguments", calls.length === 1 && anchor);
-    }
-
-    this.steps++;
-    if (!this.foldPaused()) this.pauseNotified = false;
-    if (this.noticeDelivered && !this.intent) {
-      const scope = this.grant;
-      this.ignoreStreak++;
-      this.noticeCooldown = this.steps + Math.min(32, 8 * 2 ** (this.ignoreStreak - 1));
-      this.urgentCooldown = this.steps + URGENT_GAP;
-      this.invalidate();
-      // A successful solitary search may use the original invitation on
-      // the next step. It never reissues the notice or renews a retry.
-      const search = contextCalls[0];
-      if (
-        anchor &&
-        calls.length === 1 &&
-        callArgs(search).action === "find" &&
-        !failed.has(search.id) &&
-        scope &&
-        !scope.retry
-      ) {
-        this.followUp = { kind: "search", scope: followUpScope(scope), anchor, step: this.steps };
-      }
-    }
-    this.grant = undefined;
-    this.noticeDelivered = false;
-    this.expireOffloads();
-    if (!Array.isArray(message?.content)) return;
-    const files = new Set();
-    const targets = new Set();
-    for (const call of message.content) {
-      if (!call || !TOOL_CALL_TYPES.has(call.type) || failed.has(call.id)) continue;
-      const args = callArgs(call);
-      const raw = typeof args === "string" ? args : JSON.stringify(args);
-      for (const target of readTargets(call.name, raw, root, files)) targets.add(target);
-    }
-    for (const target of targets) {
-      // A filesystem read and the recall tool may refer to the same trial.
-      const trial = [...this.pending, ...this.resolved].find(([, info]) => info?.file === target);
-      this.reread(trial?.[0] ?? target);
-    }
-    for (const path of files) {
-      if (path.length > 4096) continue;
-      const previous = this.lastRead.get(path);
-      if (previous !== undefined && previous !== this.steps) {
-        this.policy?.onReuseObserved(this.steps - previous, false);
-      }
-      if (this.lastRead.size >= 1024) this.lastRead.delete(this.lastRead.keys().next().value);
-      this.lastRead.set(path, this.steps);
-    }
-  }
-
-  // A later extension can replace our drafts. Charge only edits the host actually projected.
-  reconcile(items) {
-    const proposed = this.proposed;
-    if (!proposed) return;
-    this.proposed = undefined;
-    if (proposed.cuts) {
-      // One source can project multiple messages. A trailing note must not hide a committed card.
-      const expected = new Map(proposed.cuts.map((cut) => [cut.targetId, cut.cardText]));
-      const confirmed = new Set();
-      for (const { sourceId, message } of items) {
-        if (
-          message.role === "toolResult" &&
-          expected.has(sourceId) &&
-          textOf(message.content) === expected.get(sourceId)
-        ) {
-          confirmed.add(sourceId);
-        }
-      }
-      const applied = proposed.cuts.filter((cut) => confirmed.has(cut.targetId));
-      if (applied.length) this.onLocalPrune(applied, items);
-      return;
-    }
-    const visible = new Map(items.map((item) => [item.sourceId, textOf(item.message.content)]));
-    let appliedCount = 0,
-      saved = 0;
-    for (const plan of proposed.plans) {
-      const [first, ...rest] = plan.ids;
-      if (plan.summary === null ? visible.has(first) : visible.get(first) !== plan.summary) continue;
-      if (rest.some((id) => visible.has(id))) continue;
-      const observation = plan.observation;
-      this.policy?.onSurfaceDelta(observation.summaryTokens - observation.removedTokens);
-      this.resetRejections();
-      this.postFoldUntil = this.steps + POST_FOLD_GAP;
-      this.exchangeTokens = proposed.exchangeTokens ?? 0;
-      if (plan.correction) {
-        this.log?.({ event: "correction", target: plan.target });
-        continue;
-      }
-      appliedCount++;
-      this.stats.folds++;
-      saved += observation.removedTokens - observation.summaryTokens;
-      this.policy?.onCompacted(observation);
-      this.log?.({ event: "stage_fold", target: plan.target, ...observation });
-    }
-    this.stats.saved += Math.max(0, saved);
-    if (saved > (proposed.exchangeTokens ?? 0) && appliedCount === proposed.plans.length) {
-      this.receipts.clear();
-      this.receipts.add(proposed.callId);
-    }
-  }
-
   onLocalPrune(cuts, items) {
     this.invalidateProjection();
     const inv = inventoryContext(groupsOf(items));
@@ -707,29 +574,49 @@ export class PenroSessionController {
     const savings = { active: 0, done: 0 };
     for (const cut of cuts) {
       const index = items.findIndex((item) => item.sourceId === cut.targetId);
+      if (index < 0) continue;
       savings[index < latestUser ? "done" : "active"] += cut.tokens - cut.cardTokens;
     }
     const delta = -savings.done - savings.active;
     this.stats.cuts += cuts.length;
     this.stats.saved -= delta;
     this.policy?.onSurfaceDelta(delta);
-    if (savings.done) this.policy?.onLocalWorkPruned("done", inv.completedTokens, savings.done);
-    if (savings.active) this.policy?.onLocalWorkPruned("active", inv.activeTotalTokens, savings.active);
+    if (savings.done)
+      this.policy?.onLocalWorkPruned(
+        "done",
+        Math.max(0, inv.completedTokens - savings.done),
+        savings.done,
+      );
+    if (savings.active)
+      this.policy?.onLocalWorkPruned(
+        "active",
+        Math.max(0, inv.activeTotalTokens - savings.active),
+        savings.active,
+      );
     this.log?.({ event: "local_prune", delta, ...savings });
   }
 
   notice(items) {
     if (!this.settings.stageFold || this.foldPaused() || !this.policy) return;
     const followMinStep = this.followUp?.minStep ?? this.followUp?.step;
-    if (this.intent || (followMinStep !== undefined && followMinStep > this.steps)) return;
+    if (followMinStep !== undefined && followMinStep > this.steps) return;
     const groups = groupsOf(items, this.log);
     const key = prefixKey(groups);
-    // configure() refreshes pressure and peak usage independently. A second
-    // callback cannot create another economic step or replace a scoped offer.
-    if (this.lastRequest?.step === this.steps) {
+    const sameStep = this.lastRequest?.step === this.steps;
+    // 上一轮 notice 未被 commitFoldNow 消费而上下文已前进：模型忽略了该 notice，进入指数退避。
+    if (this.noticeDelivered && this.lastRequest && this.lastRequest.key !== key) {
+      this.ignoreStreak++;
+      this.noticeCooldown = this.steps + Math.min(32, 8 * 2 ** (this.ignoreStreak - 1));
+      this.urgentCooldown = this.steps + URGENT_GAP;
+      this.invalidate();
+      if (sameStep) return undefined;
+    } else if (sameStep) {
+      // configure() refreshes pressure and peak usage independently. A second
+      // callback cannot create another economic step or replace a scoped offer.
       if (this.lastRequest.key !== key) {
         this.grant = undefined;
         this.noticeDelivered = false;
+        return undefined;
       }
       return this.noticeDelivered ? this.grant?.notice : undefined;
     }
@@ -741,12 +628,15 @@ export class PenroSessionController {
     const allowUrgent = this.steps >= this.urgentCooldown;
     const minimumRelief =
       this.steps < this.postFoldUntil ? this.exchangeTokens + MIN_URGENT_RELIEF : 0;
+    const observeStep = this.lastObservedStep !== this.steps;
     const decision = this.policy.decide(groups, Math.max(measured, this.latest), {
       quiet,
       allowUrgent,
       minimumRelief,
       deferNotice: true,
+      observeStep,
     });
+    if (observeStep) this.lastObservedStep = this.steps;
     const anchor = groups.at(-1);
     const followStepOutOfRange =
       follow &&
@@ -846,7 +736,11 @@ export class PenroSessionController {
       let totalSaved = 0;
       for (const plan of plans) {
         const observation = plan.observation;
-        this.policy?.onSurfaceDelta(observation.summaryTokens - observation.removedTokens);
+        this.policy?.onSurfaceDelta(
+          plan.correction
+            ? observation.summaryTokens
+            : observation.summaryTokens - observation.removedTokens,
+        );
         if (plan.correction) {
           this.log?.({ event: "correction", target: plan.target });
           continue;
@@ -867,8 +761,8 @@ export class PenroSessionController {
         id: plan.target,
         target: plan.target,
         checksum: plan.checksum,
-        firstSourceId: plan.ids[0] ?? null,
-        coveredSourceIds: [...plan.ids],
+        firstSourceId: plan.correction === true ? null : (plan.ids[0] ?? null),
+        coveredSourceIds: plan.correction === true ? [] : [...plan.ids],
         coveredGroupIds: [...plan.groupIds],
         summaryText: plan.summary ?? null,
         deleteOnly: plan.deleteOnly === true || plan.summary === null,
@@ -901,6 +795,7 @@ export class PenroSessionController {
       version: 1,
       steps: this.steps,
       latest: this.latest,
+      lastObservedStep: this.lastObservedStep ?? -1,
       route: this.route ?? null,
       window: this.window ?? null,
       reserve: this.reserve ?? null,
@@ -924,6 +819,9 @@ export class PenroSessionController {
       receipts: [...this.receipts],
       lastRead: [...this.lastRead.entries()],
       grant: serializeGrant(this.grant),
+      lastRequest: this.lastRequest
+        ? { step: this.lastRequest.step, key: this.lastRequest.key }
+        : null,
       followUp: this.followUp
         ? {
             kind: this.followUp.kind,
@@ -991,8 +889,10 @@ export class PenroSessionController {
     controller.noticeDelivered = snapshot.noticeDelivered === true;
     controller.reviewSummary = snapshot.reviewSummary === true;
 
-    if (Array.isArray(snapshot.pending)) controller.pending = new Map(snapshot.pending);
-    if (Array.isArray(snapshot.resolved)) controller.resolved = new Map(snapshot.resolved);
+    const mapEntries = (value) =>
+      Array.isArray(value) ? value.filter((entry) => Array.isArray(entry) && entry.length >= 2) : [];
+    controller.pending = new Map(mapEntries(snapshot.pending));
+    controller.resolved = new Map(mapEntries(snapshot.resolved));
     if (Array.isArray(snapshot.recalledThisTurn)) {
       controller.recalledThisTurn = new Set(
         snapshot.recalledThisTurn.filter((id) => typeof id === "string"),
@@ -1001,8 +901,17 @@ export class PenroSessionController {
     if (Array.isArray(snapshot.receipts)) {
       controller.receipts = new Set(snapshot.receipts.filter((id) => typeof id === "string"));
     }
-    if (Array.isArray(snapshot.lastRead)) controller.lastRead = new Map(snapshot.lastRead);
+    controller.lastRead = new Map(mapEntries(snapshot.lastRead));
     controller.grant = restoreGrant(snapshot.grant);
+    controller.lastObservedStep = Number.isInteger(snapshot.lastObservedStep)
+      ? snapshot.lastObservedStep
+      : -1;
+    controller.lastRequest =
+      isPlainObject(snapshot.lastRequest) &&
+      Number.isInteger(snapshot.lastRequest.step) &&
+      typeof snapshot.lastRequest.key === "string"
+        ? { step: snapshot.lastRequest.step, key: snapshot.lastRequest.key }
+        : undefined;
     const followScope = restoreScope(snapshot.followUp?.scope);
     controller.followUp =
       isPlainObject(snapshot.followUp) && followScope

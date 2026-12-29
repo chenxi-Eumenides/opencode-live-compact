@@ -4,7 +4,9 @@
 // 配置来源（按低 → 高优先级自动合并，不依赖自定义环境变量）：
 //   1. 内置默认配置
 //   2. <OpenCode 配置目录>/live-compact.jsonc
-//      （目录跟随 OPENCODE_CONFIG_DIR / 插件所在 plugins/ 上级目录 / $XDG_CONFIG_HOME/opencode）
+//      （配置目录优先级：ctx.paths.config / ctx.config.dir / ctx.app.paths.config
+//        → OPENCODE_CONFIG_DIR → 插件所在 plugins/ 上级目录
+//        → $XDG_CONFIG_HOME/opencode → ~/.config/opencode）
 //   3. <当前工作区>/.opencode/live-compact.jsonc（项目级覆盖）
 //   4. OpenCode opencode.jsonc 中 plugins 项传入的 ctx.options（支持 options.configPath）
 //
@@ -12,7 +14,7 @@
 // - 支持 // 行注释、/* *\/ 块注释与尾随逗号；字符串内的 //、/* 不会被误切。
 // - 文件不存在时插件使用内置默认值，且不会自动创建文件。
 // - 非法字段会记入 warnings 并回落默认值；解析失败会显式记录错误并回落默认配置。
-// - 本文件中的值均为当前默认值，可直接运行验证不含任何告警。
+// - 顶层字段为当前默认值；底部 models 仅展示常用模型覆写示例（默认值为 {}）。
 // =============================================================================
 {
   // ---------------------------------------------------------------------------
@@ -108,9 +110,10 @@
   // ---------------------------------------------------------------------------
   // 存储与日志
   // ---------------------------------------------------------------------------
-  // 状态目录：null 表示跟随 OpenCode 状态目录
-  // 默认优先级：ctx.paths.state > $XDG_STATE_HOME/opencode/live-compact
-  //            > ~/.local/state/opencode/live-compact
+  // 状态目录：null 表示跟随 OpenCode 状态目录（<OpenCode 状态目录>/live-compact）
+  // 状态目录优先级：ctx.paths.state / ctx.app.paths.state
+  //   → ctx.paths.data / ctx.app.paths.data 下的 storage
+  //   → $XDG_STATE_HOME/opencode → ~/.local/state/opencode
   "stateDir": null,
 
   // 影子归档总量上限（正数，单位 MB）：超出后按 LRU 清理

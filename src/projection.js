@@ -294,10 +294,6 @@ export function applySessionProjectionToMessages(messages, sessionState = {}, op
         // 实验性更正：solo-call（维护调用）的 assistant + tool 一起被更正摘要替换。
         maintenanceCallId = rawCallId;
         coveredToolIds.add(rawCallId);
-      } else if (!Object.hasOwn(receiptsMap, rawCallId) && !Object.hasOwn(receiptsMap, fold.callId)) {
-        // 兼容折叠记录直接用 callId 指向被折叠工具调用的形态；
-        // 若该 callId 已登记在 receipts 中，则它是维护调用本身，必须保留给回执步骤处理。
-        coveredToolIds.add(rawCallId);
       }
     }
 
@@ -371,7 +367,7 @@ export function applySessionProjectionToMessages(messages, sessionState = {}, op
       }
 
       if (message?.role === "assistant" && info) {
-        const coveredAssistant = coveredAssistantIds.has(info.sourceId);
+        const coveredAssistant = covered.has(info.sourceId);
         const soloCorrection = fold.correction === true && Boolean(maintenanceCallId)
           && messageHasToolCall(message, maintenanceCallId);
         if (coveredAssistant || soloCorrection) {
@@ -516,7 +512,7 @@ function normalizeUserContent(content) {
 function normalizeNonTextBlock(part) {
   if (!isPlainObject(part)) return { type: "image", value: part };
   if (part.type === "image" || part.type === "media") return { ...part };
-  if (part.type === "file") return { type: "image", ...part };
+  if (part.type === "file") return { ...part, type: "image" };
   return { ...part };
 }
 

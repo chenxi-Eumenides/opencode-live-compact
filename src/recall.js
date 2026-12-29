@@ -6,13 +6,13 @@ import { directory } from "./penro-directory.js";
 import { archiveTarget } from "./penro-ids.js";
 import { Script, createContext } from "node:vm";
 import { safeSliceStart, temporaryOutputPath } from "./plan.js";
-import { readShadowRecord, shadowRecords } from "./shadow.js";
+import { readShadowRecord, shadowRecords, shadowTarget } from "./shadow.js";
 
 const MAX_TEXT = 20000;
 const MAX_MATCHES = 100;
 const MAX_HIT_LINES = 5;
 const MAX_PREVIEW_CHARS = 160;
-export const RECALL_SCAN_MAX_BYTES = 64 * 1024 * 1024;
+const RECALL_SCAN_MAX_BYTES = 64 * 1024 * 1024;
 const regexMatchLines = new Script(`
   expression.lastIndex = 0;
   if (!expression.test(text)) {
@@ -35,8 +35,9 @@ const regexMatchLines = new Script(`
   }
 `);
 
-function matcher(pattern) {
-  const regex = /^\/(.*)\/([a-z]*)$/s.exec(pattern);
+function matcher(pattern, forceLiteral = false) {
+  // 仅识别合法 JS flag 集，避免把 /etc/hosts 这类路径误当正则。
+  const regex = forceLiteral ? null : /^\/(.*)\/([dgimsuvy]*)$/s.exec(pattern);
   if (!regex) {
     return (text) => {
       if (!text.includes(pattern)) return null;
@@ -97,7 +98,8 @@ function excerpt(record, offset, limit, charOffset = 1) {
   let text = selected.slice(from, from + MAX_TEXT);
   if (from + text.length < selected.length && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
   return {
-    ...recordInfo(record), text, offset: start + 1, linesReturned: start < end ? text.split("\n").length : 0,
+    ...recordInfo(record), text, offset: start + 1,
+    linesReturned: start < end && text.length > 0 ? text.split("\n").length : 0,
     truncated: from > 0 || from + text.length < selected.length || start > 0 || end < lines.length,
     ...(from + text.length < selected.length ? { nextCharOffset: from + text.length + 1 } : {}),
   };
@@ -137,7 +139,7 @@ function normalizeShadowTarget(raw) {
 function readTarget(args, sessionId, root, onRead) {
   const { toolCallId, query, offset, limit, charOffset } = args;
   const normalizedTarget = normalizeShadowTarget(toolCallId);
-  const parsed = archiveTarget(normalizedTarget) ?? { key: normalizedTarget };
+  const parsed = archiveTarget(normalizedTarget);
   if (!parsed || parsed.resultSeq !== undefined) {
     return {
       error: `Invalid archive target "${String(toolCallId)}". Use ingress:<id>, cut:<id>, fold:<id>, fold:<id>:catalog, fold:<id>#L1-L20, or fold:index.`,
@@ -158,10 +160,22 @@ function readTarget(args, sessionId, root, onRead) {
   let skipped = 0;
   for (const id of candidates) {
     if (record) break;
+    const filter = base.startsWith("cut:") ? { cutId: id } : { toolCallId: id };
+    // O(1) 直查当前 v3 目标键；未命中或损坏再回退扫描目录（兼容 v2 与别名）。
+    try {
+      const direct = shadowTarget(sessionId, id, root);
+      const found = readShadowRecord({ dir: direct.dir, key: direct.key, version: "v3" }, sessionId, filter);
+      if (found) {
+        record = renderArchive(found, catalog);
+        if (!catalog) source = found.archiveKind === "ingress" ? found.targetId : direct.key + ".txt";
+        break;
+      }
+    } catch (error) {
+      if (error.toolCallId === id) return { error: `备份校验失败（${error.message}）。` };
+    }
     for (const ref of shadowRecords(sessionId, root)) {
       try {
-        const found = readShadowRecord(ref, sessionId,
-          base.startsWith("cut:") ? { cutId: id } : { toolCallId: id });
+        const found = readShadowRecord(ref, sessionId, filter);
         if (found) {
           record = renderArchive(found, catalog);
           // File reads and all tool aliases identify the same verified body.
@@ -186,9 +200,20 @@ function readTarget(args, sessionId, root, onRead) {
     const hits = [];
     const lines = record.text.split("\n");
     for (let i = start - 1; i < Math.min(end ?? lines.length, lines.length); i++) {
-      const at = lines[i].indexOf(query);
+      const line = lines[i];
+      const at = line.indexOf(query);
       if (at < 0) continue;
-      hits.push({ line: i + 1, text: lines[i].slice(Math.max(0, at - 60), at + 160) });
+      let left = Math.max(0, at - 60);
+      if (left > 0 && /[\uDC00-\uDFFF]/.test(line.charAt(left))
+        && /[\uD800-\uDBFF]/.test(line.charAt(left - 1))) {
+        left -= 1;
+      }
+      let right = Math.min(line.length, at + Math.max(160, query.length + 40));
+      if (right < line.length && /[\uD800-\uDBFF]/.test(line.charAt(right - 1))
+        && /[\uDC00-\uDFFF]/.test(line.charAt(right))) {
+        right -= 1;
+      }
+      hits.push({ line: i + 1, text: line.slice(left, right) });
       if (hits.length >= Math.min(positiveInteger(limit, 20), MAX_MATCHES)) break;
     }
     onRead?.(record.toolCallId, hits.length && query.trim() ? source : undefined);
@@ -209,10 +234,11 @@ export function recallShadow(args, sessionId, root, options = {}) {
 
   if (toolCallId !== undefined) return readTarget(args, sessionId, root, options.onRead);
   if (charOffset !== undefined) return { error: "charOffset 仅用于按 toolCallId 取回原文。" };
+  const forceLiteral = args?.literal === true || options?.literal === true;
   let matches;
-  if (typeof pattern !== "string" || !pattern.length || pattern.length > 200) return { error: "pattern 必须为 1–200 个字符。" };
+  if (typeof pattern !== "string" || !pattern.length || pattern.length > 512) return { error: "pattern 必须为 1–512 个字符。" };
   try {
-    matches = matcher(pattern);
+    matches = matcher(pattern, forceLiteral);
   } catch {
     return { error: "无效的正则表达式。" };
   }

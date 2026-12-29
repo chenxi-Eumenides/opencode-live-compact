@@ -37,7 +37,7 @@ function lastIndexWhere(list, predicate) {
  * 在已完成且未受保护的组中查找字面量查询。
  * 移植自 pi-live-compact/src/context-tool.mjs，groupsOf 由调用方注入（函数或 { groupsOf }）。
  */
-export function findGroups(items, controller, args, deps) {
+function findGroups(items, controller, args, deps) {
   const groupsOf = typeof deps === "function" ? deps : deps?.groupsOf;
   if (typeof groupsOf !== "function") {
     throw new Error("findGroups requires a groupsOf(items) dependency");
@@ -52,21 +52,29 @@ export function findGroups(items, controller, args, deps) {
     throw new Error("Expected 1–8 literal queries");
   }
   const paper = controller?.settings?.preset === "paper-v1";
+  const requestedLimit =
+    Number.isSafeInteger(args?.limit) && args.limit > 0 ? args.limit : 20;
+  const cap = paper ? Math.min(requestedLimit, 20) : Math.min(requestedLimit, 100);
   const groups = groupsOf(items);
   const latest = lastIndexWhere(groups, (group) => group.kind === "user");
   const matches = [];
   for (let index = 0; index < groups.length; index += 1) {
     const group = groups[index];
-    if (!group.complete || (index >= latest && !controller?.grant?.spans?.has(group.id))) continue;
+    if (
+      !group.complete ||
+      (latest >= 0 && index >= latest && !controller?.grant?.spans?.has(group.id))
+    ) {
+      continue;
+    }
     const text = group.messages.map((message) => textOf(message.content)).join("\n");
     const at = queries.map((query) => text.indexOf(query)).find((position) => position >= 0);
     if (at === undefined) continue;
-    if (matches.length >= 20) {
-      if (paper) throw new Error("More than 20 matches; narrow queries.");
+    if (matches.length >= cap) {
+      if (paper && cap >= 20) throw new Error("More than 20 matches; narrow queries.");
       return {
         matches,
         truncated: true,
-        hint: "20 matches reached. Narrow the query or specify a target and line range.",
+        hint: `${cap} matches reached. Narrow the query or specify a target and line range.`,
       };
     }
     matches.push({
@@ -190,7 +198,7 @@ function buildFallbackStatus(accessed) {
   const cuts = state.cuts && typeof state.cuts === "object" ? Object.keys(state.cuts).length : 0;
   const folds = Array.isArray(state.folds) ? state.folds.length : 0;
   const receipts = state.receipts && typeof state.receipts === "object" ? Object.keys(state.receipts).length : 0;
-  const stats = state.stats && typeof state.stats === "object" ? state.stats : {};
+  const stats = controller?.stats && typeof controller.stats === "object" ? controller.stats : {};
   return {
     sessionId: accessed?.sessionId ?? null,
     model: effective.model ?? settings.model ?? accessed?.model ?? null,
@@ -272,7 +280,6 @@ export function createLiveCompactContextTool(access, deps = {}) {
         const accessed = await access(toolCtx, action);
         const {
           sessionId,
-          state = {},
           controller,
           items = [],
           blocked,
@@ -292,7 +299,11 @@ export function createLiveCompactContextTool(access, deps = {}) {
             );
           }
           const result = withHint(
-            recallShadow({ pattern: args.query, limit: args.limit }, sessionId, shadowPath),
+            recallShadow(
+              { pattern: args.query, limit: args.limit, literal: true },
+              sessionId,
+              shadowPath,
+            ),
             controller,
             args.limit !== undefined,
           );
@@ -363,7 +374,7 @@ export function createLiveCompactContextTool(access, deps = {}) {
             'Expected 1–8 changes: pass changes=[{ start_id, end_id?, text }] copied from the current <live_compact_notice>.',
           );
         }
-        const callId = toolCtx?.id;
+        const callId = toolCtx?.id ?? toolCtx?.callID ?? toolCtx?.toolCallId;
         if (typeof callId !== "string" || !callId) {
           throw new Error("Missing tool call id for fold receipt");
         }

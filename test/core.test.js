@@ -24,7 +24,7 @@ import {
   resolvePricingCliff,
 } from "../src/penro-rates.js";
 import { appendOnlyReason, sessionPaused } from "../src/penro-route.js";
-import { rememberOriginal, shadowRoot } from "../src/shadow.js";
+import { rememberOriginal, sha256, shadowRoot, verifyFold } from "../src/shadow.js";
 import { recallShadow } from "../src/recall.js";
 import { offloadToolResult, DEFAULT_INGRESS_EXCLUDED_TOOLS } from "../src/penro-ingress.js";
 import {
@@ -41,6 +41,7 @@ import {
   selectCuts,
 } from "../src/plan.js";
 import { PenroSessionController, PAUSED } from "../src/penro-session.js";
+import { inventoryContext } from "../src/penro-policy.js";
 import { groupsOf, makeGrant } from "../src/penro-fold.js";
 import {
   createEmptySessionState,
@@ -2452,5 +2453,330 @@ describe("commands: parseLiveCompactCommand", () => {
     assert.equal(unknown.command, "bogus");
     assert.deepEqual(unknown.args, ["arg"]);
     assert.match(unknown.error, /未知子命令：bogus。输入 \/live-compact help 查看帮助。/);
+  });
+});
+
+// ===========================================================================
+// 8. 审计修复回归：correction / 控制器步进与退避 / 投影与召回 / 路由
+// ===========================================================================
+
+describe("审计回归：experimental 更正摘要与控制器行为", () => {
+  test("experimental 下 correction:true 仅替换维护调用，保留原摘要且 firstSourceId 为 null、coveredSourceIds 为空", () => {
+    const root = makeTempDir();
+    const shadowPath = join(root, "shadow");
+    const sessionId = "session-correction-exp";
+    const controller = new PenroSessionController({ preset: "experimental" });
+    controller.configure({
+      modelRef: { providerID: "gateway", id: "deepseek-v4.1-flash" },
+      modelInfo: {
+        id: "deepseek-v4.1-flash",
+        providerID: "gateway",
+        limit: { context: 20000 },
+        cost: { input: 0.15, output: 0.6, cache: { read: 0.003, write: 0.15 } },
+      },
+      effectiveConfig: { preset: "experimental", stageFold: true, reserveTokens: 1000 },
+      latestTokens: 1000,
+    });
+    const summaryText =
+      "Stage summary\n[shadow:fold:11111111-2222-3333-4444-555555555555]\n<penro_directory>\n- fold:x:catalog\n</penro_directory>";
+    const items = [
+      foldUserItem("user-1", "start"),
+      foldAssistantItem("asst-1", "c1"),
+      foldToolItem("tool-1", "c1", "A".repeat(12000)),
+      {
+        sourceId: "summary-1",
+        message: { role: "assistant", content: [{ type: "text", text: summaryText }], stopReason: "stop" },
+      },
+      foldUserItem("user-2", "latest request"),
+    ];
+
+    controller.onUserTurn();
+    const notice = controller.notice(items);
+    assert.ok(notice && notice.includes("correction:true"), "experimental 摘要修订 notice 应提示 correction:true");
+    const summaryAlias = [...controller.grant.aliases.entries()].find(
+      ([, realId]) => realId === "xsummary-1",
+    )?.[0];
+    assert.ok(summaryAlias, "notice 应授权 summary-1 的低熵别名");
+
+    const soloItems = [...items, foldSoloItem("solo-1", "call_fix_1")];
+    const result = controller.commitFoldNow(
+      "call_fix_1",
+      [{ start_id: summaryAlias, text: "Appended fact.", correction: true }],
+      soloItems,
+      { sessionId, shadowPath },
+    );
+    assert.equal(result.foldRecords.length, 1);
+    const record = result.foldRecords[0];
+    assert.equal(record.correction, true);
+    assert.equal(record.firstSourceId, null);
+    assert.deepEqual(record.coveredSourceIds, []);
+    assert.deepEqual(record.coveredGroupIds, ["xsummary-1"]);
+    assert.ok(record.summaryText.includes("Factual correction"));
+
+    const messages = [
+      { id: "msg_u1", role: "user", content: [{ type: "text", text: "start" }] },
+      { id: "msg_a1", role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: {} }] },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", id: "c1", name: "bash", result: { type: "text", value: "A".repeat(12000) } },
+        ],
+      },
+      { id: "summary-1", role: "assistant", content: [{ type: "text", text: summaryText }] },
+      {
+        id: "msg_solo",
+        role: "assistant",
+        content: [{ type: "tool-call", id: "call_fix_1", name: "live_compact_context", input: { action: "fold" } }],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", id: "call_fix_1", name: "live_compact_context", result: { type: "text", value: "ok" } },
+        ],
+      },
+      { id: "msg_u2", role: "user", content: [{ type: "text", text: "latest request" }] },
+    ];
+    const projected = applySessionProjectionToMessages(messages, { folds: result.foldRecords });
+    assert.equal(projected.appliedFolds, 1);
+    assert.ok(
+      projected.messages.some((m) => m.id === "summary-1" && JSON.stringify(m).includes("Stage summary")),
+      "原始摘要必须保留，不得被更正摘要替换",
+    );
+    const summaryJson = JSON.stringify(projected.messages);
+    assert.ok(summaryJson.includes("Factual correction to"), "更正摘要应替换维护调用");
+    assert.equal(summaryJson.includes("call_fix_1"), false, "维护调用及其 tool-result 应被移除");
+  });
+
+  test("observeStepUsage 后 notice 不重复调用 policy.est.observeStep（stageCalls 只增加 1）", () => {
+    const controller = makeFoldController();
+    controller.observeStepUsage({ input: 9000, output: 100, cached: 1000 });
+    assert.equal(controller.steps, 1);
+    assert.equal(controller.policy.est.stageCalls, 1);
+    assert.equal(controller.lastObservedStep, 1);
+
+    const notice = controller.notice(foldNoticeItems());
+    assert.ok(notice);
+    assert.equal(controller.policy.est.stageCalls, 1, "同一 step 的 notice 不应再次 observeStep");
+    assert.equal(controller.lastObservedStep, 1);
+  });
+
+  test("observeStepUsage 按 tau 结算到期 pending offload，未到期保持 pending", () => {
+    const controller = makeFoldController();
+    const betaBefore = controller.policy.est.offloadBeta;
+    const tau = Math.round(controller.policy.getReuseTau());
+    controller.recordOffload("cut:tool-x", 100, "/tmp/x");
+    assert.equal(controller.pending.size, 1);
+
+    for (let index = 1; index < tau; index += 1) {
+      controller.observeStepUsage({ input: 5000 + index, output: 10, cached: 0 });
+    }
+    assert.equal(controller.pending.size, 1, "tau 到达前 pending 不应结算");
+    assert.equal(controller.resolved.size, 0);
+
+    controller.observeStepUsage({ input: 5000, output: 10, cached: 0 });
+    assert.equal(controller.pending.size, 0);
+    assert.equal(controller.resolved.has("cut:tool-x"), true);
+    assert.equal(controller.policy.est.offloadBeta, betaBefore + 1);
+  });
+
+  test("模型忽略 notice 且未 commitFoldNow 时 ignoreStreak 递增并进入指数退避", () => {
+    const controller = makeFoldController();
+    const items = foldNoticeItems();
+    assert.ok(controller.notice(items));
+    assert.equal(controller.ignoreStreak, 0);
+
+    // 上下文推进但未提交 fold：视为忽略
+    controller.observeStepUsage({ input: 9000, output: 100, cached: 0 });
+    const advanced = [...items, foldUserItem("user-2", "more")];
+    const ignored = controller.notice(advanced);
+    assert.equal(ignored, undefined);
+    assert.equal(controller.ignoreStreak, 1);
+    assert.equal(controller.noticeCooldown, controller.steps + 8);
+    assert.equal(controller.urgentCooldown, controller.steps + 4);
+
+    // 退避期内继续推进，仍不发 notice 也不重复累加 ignoreStreak
+    controller.observeStepUsage({ input: 9000, output: 100, cached: 0 });
+    const stillQuiet = controller.notice([...advanced, foldUserItem("user-3", "more")]);
+    assert.equal(stillQuiet, undefined);
+    assert.equal(controller.ignoreStreak, 1);
+
+    // 退避期满后可再次收到 notice
+    while (controller.steps < controller.noticeCooldown) {
+      controller.observeStepUsage({ input: 9000, output: 100, cached: 0 });
+    }
+    const nextItems = [...advanced, foldUserItem("user-4", "again")];
+    const redelivered = controller.notice(nextItems);
+    assert.ok(redelivered);
+
+    // 再次被忽略：ignoreStreak=2，cooldown 翻倍为 16
+    controller.observeStepUsage({ input: 9000, output: 100, cached: 0 });
+    const ignoredAgain = controller.notice([...nextItems, foldUserItem("user-5", "again2")]);
+    assert.equal(ignoredAgain, undefined);
+    assert.equal(controller.ignoreStreak, 2);
+    assert.equal(controller.noticeCooldown, controller.steps + 16);
+    assert.equal(controller.urgentCooldown, controller.steps + 4);
+  });
+
+  test("onLocalPrune 按裁剪前 items 的剩余量降低 done 租金，未命中 targetId 不误计入 done", () => {
+    const controller = makeFoldController();
+    controller.policy.rentDone = 1000;
+    controller.policy.rentActive = 800;
+    const items = [
+      foldUserItem("user-1", "start"),
+      foldAssistantItem("asst-1", "c1"),
+      foldToolItem("tool:c1", "c1", "A".repeat(4000)),
+      foldUserItem("user-2", "latest request"),
+    ];
+    const inventory = inventoryContext(groupsOf(items));
+    const cut = { targetId: "tool:c1", tokens: 400, cardTokens: 50 };
+    const savings = cut.tokens - cut.cardTokens;
+    const expected =
+      controller.policy.rentDone *
+      (Math.max(0, inventory.completedTokens - savings) / inventory.completedTokens);
+
+    controller.onLocalPrune([cut], items);
+    assertClose(controller.policy.rentDone, expected);
+    assert.ok(controller.policy.rentDone < 1000, "租金应下降而不是维持原值");
+    assert.equal(controller.policy.rentActive, 800, "active 租金不受 done 裁剪影响");
+
+    const rentAfter = controller.policy.rentDone;
+    controller.onLocalPrune([{ targetId: "tool:missing", tokens: 5000, cardTokens: 0 }], items);
+    assert.equal(controller.policy.rentDone, rentAfter, "未命中 targetId 不应降低 done 租金");
+  });
+
+  test("toSnapshot/fromSnapshot 保留 lastRequest 与 lastObservedStep，并容忍空 deltas 及损坏 Map 项", () => {
+    const controller = makeFoldController();
+    controller.observeStepUsage({ input: 9000, output: 100, cached: 100 });
+    assert.ok(controller.notice(foldNoticeItems()));
+    const snapshot = JSON.parse(JSON.stringify(controller.toSnapshot()));
+    assert.equal(snapshot.lastObservedStep, controller.lastObservedStep);
+    assert.equal(snapshot.lastRequest.step, controller.lastRequest.step);
+    assert.equal(snapshot.lastRequest.key, controller.lastRequest.key);
+
+    snapshot.policy.est.deltas = [];
+    snapshot.pending = ["bad", ["one"], ["ok", { step: 1, file: "x.txt" }], null, 42];
+    snapshot.resolved = [["r", { step: 0 }], "bad", ["only"]];
+    snapshot.lastRead = [["/tmp/a", 3], "bad", ["only"]];
+
+    let restored;
+    assert.doesNotThrow(() => {
+      restored = PenroSessionController.fromSnapshot(snapshot, {});
+    });
+    assert.equal(restored.lastObservedStep, controller.lastObservedStep);
+    assert.deepEqual(restored.lastRequest, controller.lastRequest);
+    assert.equal(restored.pending instanceof Map, true);
+    assert.deepEqual([...restored.pending.keys()], ["ok"]);
+    assert.deepEqual([...restored.resolved.keys()], ["r"]);
+    assert.deepEqual([...restored.lastRead.entries()], [["/tmp/a", 3]]);
+    assert.ok(restored.policy.est.deltas.length > 0, "空 deltas 不应覆盖默认先验窗口");
+    const stepStats = restored.policy.est.getStepStats();
+    for (const value of Object.values(stepStats)) {
+      assert.ok(Number.isFinite(value), `step stats 不应产生 NaN: ${JSON.stringify(stepStats)}`);
+    }
+  });
+
+  test("toPenroProjectionFromMessages 将 file 附件归一化为 image，不被 ...part 覆写回 file", () => {
+    const messages = [
+      { id: "u1", role: "user", content: [{ type: "text", text: "see attachment" }] },
+      { id: "a1", role: "assistant", content: [{ type: "tool-call", id: "c1", name: "read", input: {} }] },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            id: "c1",
+            name: "read",
+            result: {
+              type: "content",
+              value: [
+                { type: "file", mimeType: "image/png", data: "QUJD", filename: "shot.png" },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const entries = toPenroProjectionFromMessages(messages);
+    const toolEntry = entries.find((entry) => entry.sourceId === "tool:c1");
+    assert.ok(toolEntry);
+    const imageBlock = toolEntry.message.content.find((block) => block.type === "image");
+    assert.ok(imageBlock, "file 附件应归一化为 image 块");
+    assert.equal(imageBlock.mimeType, "image/png");
+    assert.equal(imageBlock.filename, "shot.png");
+    assert.equal(toolEntry.message.content.some((block) => block.type === "file"), false);
+  });
+});
+
+describe("审计回归：recall 字面路径搜索、非法目标与损坏归档", () => {
+  test("默认与 literal 模式搜索路径样式字符串不报无效正则；非法 target 报错；损坏归档 verifyFold 返回 false", () => {
+    const root = makeTempDir();
+    const sessionId = "session-recall-regression";
+    const target = "ingress:call_paths";
+    rememberOriginal(
+      {
+        targetId: target,
+        toolCallId: target,
+        toolName: "bash",
+        text: "config at /etc/hosts and source at /src/index",
+        archiveKind: "ingress",
+      },
+      sessionId,
+      root,
+    );
+
+    for (const pattern of ["/etc/hosts", "/src/index"]) {
+      const byDefault = recallShadow({ pattern }, sessionId, root);
+      assert.equal(byDefault.error, undefined, `默认模式搜索 ${pattern} 不应报无效正则`);
+      assert.ok(byDefault.hits.length >= 1);
+      const literal = recallShadow({ pattern, literal: true }, sessionId, root);
+      assert.equal(literal.error, undefined, `literal 模式搜索 ${pattern} 不应报无效正则`);
+      assert.ok(literal.hits.length >= 1);
+    }
+
+    const invalidTarget = recallShadow({ toolCallId: "ingress:call_1#S0" }, sessionId, root);
+    assert.match(invalidTarget.error, /Invalid archive target/);
+
+    const foldTarget = "fold:33333333-4444-5555-6666-777777777777";
+    const foldText = JSON.stringify([
+      { role: "assistant", content: [{ type: "text", text: "fold body" }] },
+    ]);
+    const stored = rememberOriginal(
+      {
+        targetId: foldTarget,
+        toolCallId: foldTarget,
+        toolName: "live_compact_context",
+        archiveKind: "fold",
+        text: foldText,
+      },
+      sessionId,
+      root,
+    );
+    assert.equal(stored.status, "stored");
+    const checksum = sha256(foldText);
+    assert.equal(verifyFold(foldTarget, checksum, sessionId, root), true);
+
+    writeFileSync(stored.path, "corrupted body", "utf8");
+    let verified;
+    assert.doesNotThrow(() => {
+      verified = verifyFold(foldTarget, checksum, sessionId, root);
+    });
+    assert.equal(verified, false);
+  });
+});
+
+describe("审计回归：appendOnlyReason 对象形态 api", () => {
+  test("model.api = { id: \"openai-responses\" } 识别为 responses append-only", () => {
+    assert.equal(
+      appendOnlyReason("auto", { id: "gpt-6.2-sol", api: { id: "openai-responses" } }, []),
+      "responses",
+    );
+    assert.equal(
+      appendOnlyReason("auto", { id: "o4-mini", api: { id: "openai-responses" } }, []),
+      "responses",
+    );
+    assert.equal(
+      appendOnlyReason("auto", { id: "gpt-6.2-sol", api: { id: "openai-completions" } }, []),
+      undefined,
+    );
   });
 });

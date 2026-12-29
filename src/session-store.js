@@ -207,6 +207,7 @@ export function loadSessionState(sessionId, stateDir, options = {}) {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const opened = fstatSync(fd);
     if (!opened.isFile()) throw new Error("not a regular file");
+    if (opened.size > MAX_STATE_BYTES) throw new Error("state file too large");
     const text = readFileSync(fd, "utf8");
     closeSync(fd);
     fd = undefined;
@@ -268,6 +269,17 @@ export function saveSessionState(state, stateDir, options = {}) {
     controllerSnapshot: state.controllerSnapshot ?? null,
   };
   const data = JSON.stringify(payload);
+  const bytes = Buffer.byteLength(data);
+  if (bytes > MAX_STATE_BYTES) {
+    const error = new RangeError(`会话状态过大：${bytes} 字节，超过上限 ${MAX_STATE_BYTES} 字节 (${path})`);
+    reportError(`会话状态过大，拒绝写入 (${path})`, error, {
+      sessionId: state.sessionId,
+      path,
+      options,
+      result: "too_large",
+    });
+    throw error;
+  }
 
   const temp = join(dir, `.${key}.${process.pid}.${randomUUID()}.tmp`);
   let fd;
