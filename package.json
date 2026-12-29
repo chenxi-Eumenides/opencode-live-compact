@@ -1,0 +1,44 @@
+{
+  "name": "opencode-live-compact",
+  "version": "0.1.0",
+  "description": "Live Compact × Penro Loop v1.2.0 for OpenCode V2: archive large tool results, trim finished turns, and fold completed stages with lossless local recall.",
+  "license": "MIT AND Apache-2.0",
+  "author": "chenxi-Eumenides",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chenxi-Eumenides/opencode-live-compact.git"
+  },
+  "homepage": "https://github.com/chenxi-Eumenides/opencode-live-compact#readme",
+  "bugs": {
+    "url": "https://github.com/chenxi-Eumenides/opencode-live-compact/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "context-management",
+    "live-compact",
+    "penro-loop",
+    "prompt-caching"
+  ],
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./server": "./src/index.js"
+  },
+  "files": [
+    "src/",
+    "config.example.jsonc",
+    "LICENSE",
+    "LICENSE-PENRO",
+    "NOTICE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build:bundle": "bun build ./src/index.js --target=bun --format=esm --outfile dist/opencode-live-compact.js"
+  }
+}
