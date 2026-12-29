@@ -430,7 +430,9 @@ export function soloCall(groups, callId, completed = false) {
           g.messages.length <= calls(g.messages[0]).length,
       )
   ) {
-    throw Error("Fold must be called alone");
+    throw Error(
+      'Fold must be called alone. Do not combine action="fold" with any other tool calls in the same turn; wait for the next <live_compact_notice>.',
+    );
   }
   return group;
 }
@@ -632,8 +634,15 @@ function noticeEntry(first, last, tokens, title, displayId = (id) => id) {
 }
 
 function renderNotice(entries, { work, summaries, tail }, decision, tier) {
+  const foldInstruction =
+    tier.preset === "experimental"
+      ? 'Call live_compact_context alone with action="fold" and changes=[{start_id, end_id?, text}] in notice order. For A..B use start_id="A", end_id="B"; for one ID omit end_id.'
+      : 'Call live_compact_context alone with action="fold" and changes=[{start_id, end_id?, text}] in notice order. For A..B use start_id="A", end_id="B"; for one ID omit end_id. Omit correction/override.';
   return [
     "<live_compact_notice>",
+    ...(decision.isRetry
+      ? ["Retry notice: previous fold attempt was rejected. Fix the error and submit once with this notice."]
+      : []),
     "Completed ranges: " + entries + ".",
     "Protected tail: " + (tail ?? "latest user request") + ".",
     "Each listed entry is a separate block. Never span across listed entries or user/protected turns.",
@@ -652,7 +661,7 @@ function renderNotice(entries, { work, summaries, tail }, decision, tier) {
     ...(summaries && decision.revisionOnly
       ? ["Only revise a single summary for a factual correction. No summary merges or deletions."]
       : []),
-    "Call live_compact_context alone with action=fold, changes=[{start_id,end_id?,text}] in order. For A..B use start_id=A, end_id=B. For one ID omit end_id.",
+    foldInstruction,
     ...(summaries && tier.preset === "experimental"
       ? [
           "For one summary use correction:true to append a fact, or override:true to rewrite without shrinking.",
@@ -793,32 +802,38 @@ export function planFold(groups, grant, changes) {
   changes = changes.map(normalizeRange);
   if (!grant) {
     throw Error(
-      "No current fold notice. Only call live_compact_context with action=fold/replace after receiving a <live_compact_notice>.",
+      'No current fold notice. Only call live_compact_context with action="fold" immediately after receiving a <live_compact_notice>. Do not retry fold now; continue your task normally.',
     );
   }
   if (grant.user !== activeUser(groups)) {
     throw Error(
-      "Fold notice expired because active user turn changed since notice. Wait for the next <live_compact_notice>.",
+      "Fold notice expired because active user turn changed since notice. Do not retry fold now; continue your task normally until the next <live_compact_notice>.",
     );
   }
   const safe = safeFoldGroups(groups, authorizedGroup(groups, grant.decision));
   const poolIds = new Map();
   let previous = -1;
   const plans = changes.map((change) => {
-    if (
-      !change ||
-      Object.keys(change).some(
-        (k) => !["start_id", "end_id", "text", "correction", "override"].includes(k),
-      )
-    ) {
-      throw Error("Invalid change");
+    const allowedChangeKeys = ["start_id", "end_id", "text", "correction", "override"];
+    if (!change || typeof change !== "object" || Array.isArray(change)) {
+      throw Error("Invalid change: each entry must be an object { start_id, end_id?, text }.");
+    }
+    const extraKeys = Object.keys(change).filter((k) => !allowedChangeKeys.includes(k));
+    if (extraKeys.length > 0) {
+      throw Error(
+        `Invalid change keys (${extraKeys.join(", ")}). Use only start_id, optional end_id, and text.`,
+      );
     }
     for (const flag of ["correction", "override"]) {
-      if (
-        Object.hasOwn(change, flag) &&
-        (grant.preset !== "experimental" || typeof change[flag] !== "boolean")
-      ) {
-        throw Error("Expected boolean correction or override in experimental only");
+      if (!Object.hasOwn(change, flag) || change[flag] === undefined) continue;
+      if (typeof change[flag] !== "boolean") {
+        throw Error(`Invalid "${flag}" flag: expected boolean (or omit for standard folds).`);
+      }
+      // 模型常会按 JSON Schema 显式填可选布尔默认值 false；false 等价于未启用，不应拒绝。
+      if (change[flag] === true && grant.preset !== "experimental") {
+        throw Error(
+          `"${flag}: true" is only supported when preset="experimental". Omit ${flag} (or pass false) for standard folds.`,
+        );
       }
     }
     const { start_id: rawStartId, end_id: rawEndId = rawStartId, text, correction, override } = change;

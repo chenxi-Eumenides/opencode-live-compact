@@ -2138,4 +2138,129 @@ describe("回归：synthetic 消息一致性与多工作区实例事件去重", 
 
     await cleanup();
   });
+
+  test("回归（2026-12-30 01:42 故障）：correction:false 直接通过；校验拒绝后即使 context 早于 session.step.ended 仍重发 retry notice 并重试成功", async () => {
+    const dir = makeTempDir();
+    const stateDir = join(dir, "xdg-state", "opencode", "live-compact");
+    const configPath = join(dir, "live-compact.jsonc");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        enabled: true,
+        allowSubAgents: true,
+        localCut: false,
+        stageFold: true,
+        preset: "latest",
+        foldConservatism: 1,
+        activeWorkHysteresis: 1,
+      }),
+      "utf8",
+    );
+    const env = makeEnv(stateDir, dir);
+    const model = makeModel({ limit: { context: 16000, output: 2048 } });
+    const host = new MockHost({ configPath, models: [model] });
+    const sessionID = "ses_retry_race_reg";
+    host.registerSession(sessionID, {
+      model: makeSessionModel(model.id, model.providerID),
+      history: [
+        userEntry("u_retry_1", "start work"),
+        assistantEntry("a_retry_1", {
+          text: "first step",
+          tools: [{ id: "c_r1", name: "read", input: { path: "a.js" }, output: bigOutput("RETRY_ALPHA", 28000) }],
+        }),
+        assistantEntry("a_retry_2", {
+          text: "second step",
+          tools: [{ id: "c_r2", name: "read", input: { path: "b.js" }, output: bigOutput("RETRY_BETA", 28000) }],
+        }),
+        userEntry("u_retry_2", "continue"),
+      ],
+    });
+
+    const cleanup = await host.setup(createLiveCompactPlugin({ configPath, env }));
+
+    // 1) 首轮 context 发出 notice（r2..r3）
+    const ctx1 = await host.runContext(sessionID);
+    const notice1 = ctx1.messages.at(-1).content.map((b) => b.text ?? "").join("");
+    assert.ok(notice1.includes("<live_compact_notice>"));
+    assert.ok(notice1.includes("Omit correction/override"));
+
+    // 2) 第一次提交故意带非实验态 correction: true -> 失败并记录 retry followUp（不触发 session.step.ended）
+    const badCallId = "call_fold_bad_flag";
+    host.sessions.get(sessionID).history.push(
+      assistantEntry("a_fold_bad", {
+        finish: "tool-calls",
+        tools: [
+          {
+            id: badCallId,
+            name: "live_compact_context",
+            input: { action: "fold", changes: [{ start_id: "r2", end_id: "r3", text: "sum", correction: true }] },
+            status: "running",
+          },
+        ],
+      }),
+    );
+    await assert.rejects(
+      () =>
+        host.runTool(
+          "live_compact_context",
+          { action: "fold", changes: [{ start_id: "r2", end_id: "r3", text: "sum", correction: true }] },
+          toolCtx(sessionID, badCallId),
+        ),
+      /"correction: true" is only supported when preset="experimental"/,
+    );
+    // 宿主将失败工具结果写回历史
+    const badToolPart = host.sessions.get(sessionID).history.at(-1).content.find((p) => p.type === "tool");
+    badToolPart.state.status = "error";
+    badToolPart.state.error = '"correction: true" is only supported when preset="experimental".';
+
+    // 3) 模拟真实 3ms 竞态：在 session.step.ended 尚未到达之前，OpenCode 立刻发起下一轮 context！
+    const ctxRetry = await host.runContext(sessionID);
+    const retryNotice = ctxRetry.messages.at(-1).content.map((b) => b.text ?? "").join("");
+    assert.ok(retryNotice.includes("<live_compact_notice>"), "即使 session.step.ended 晚到，也必须发放 retry notice");
+    assert.ok(retryNotice.includes("Retry notice:"), "重试 notice 应显式标明 Retry notice");
+
+    // 4) 此时迟到的 session.step.ended 才到达（推进 steps），不应破坏已发放的 retry grant
+    host.emit({
+      type: "session.step.ended",
+      data: {
+        sessionID,
+        assistantMessageID: "a_fold_bad",
+        model: makeSessionModel(model.id, model.providerID),
+        tokens: { input: 14000, output: 300, cache: { read: 12000, write: 0 } },
+      },
+    });
+    await sleep(30);
+
+    // 5) 模型按报错提示去掉 correction:true（甚至带无害的 correction:false）立即重试 -> 必须成功！
+    const retryCallId = "call_fold_retry_ok";
+    const retryChanges = [{ start_id: "r2", end_id: "r3", text: "Retried summary preserving alpha & beta.", correction: false }];
+    host.sessions.get(sessionID).history.push(
+      assistantEntry("a_fold_retry_ok", {
+        finish: "tool-calls",
+        tools: [
+          {
+            id: retryCallId,
+            name: "live_compact_context",
+            input: { action: "fold", changes: retryChanges },
+            status: "running",
+          },
+        ],
+      }),
+    );
+    const retryRes = await host.runTool(
+      "live_compact_context",
+      { action: "fold", changes: retryChanges },
+      toolCtx(sessionID, retryCallId),
+    );
+    const parsed = JSON.parse(retryRes.content);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.applied, 1);
+
+    const state = readState(sessionID, stateDir, env);
+    assert.equal(state.folds.length, 1);
+    assert.equal(state.controllerSnapshot.paused, false);
+    assert.equal(state.controllerSnapshot.strikes, 0);
+
+    await cleanup();
+  });
 });

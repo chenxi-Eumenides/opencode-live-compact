@@ -574,10 +574,13 @@ export class PenroSessionController {
     this.invalidate();
     this.reject(reason);
     if (anchor && scope && !scope.retry && !this.foldPaused()) {
+      // OpenCode V2 的 session.step.ended 异步事件可能比下一轮 context 钩子晚几毫秒到达，
+      // 因此允许重试 notice 在 [minStep=当前 steps, step=steps+1] 窗口内匹配同一 anchor。
       this.followUp = {
         kind: "retry",
         scope: followUpScope(scope),
         anchor,
+        minStep: this.steps,
         step: this.steps + 1,
       };
     }
@@ -717,7 +720,8 @@ export class PenroSessionController {
 
   notice(items) {
     if (!this.settings.stageFold || this.foldPaused() || !this.policy) return;
-    if (this.intent || this.followUp?.step > this.steps) return;
+    const followMinStep = this.followUp?.minStep ?? this.followUp?.step;
+    if (this.intent || (followMinStep !== undefined && followMinStep > this.steps)) return;
     const groups = groupsOf(items, this.log);
     const key = prefixKey(groups);
     // configure() refreshes pressure and peak usage independently. A second
@@ -744,9 +748,12 @@ export class PenroSessionController {
       deferNotice: true,
     });
     const anchor = groups.at(-1);
+    const followStepOutOfRange =
+      follow &&
+      (this.steps < (follow.minStep ?? follow.step) || this.steps > follow.step);
     if (
       follow &&
-      (follow.step !== this.steps ||
+      (followStepOutOfRange ||
         follow.anchor !== anchor?.id ||
         !anchor.complete ||
         !anchor.maintenance)
@@ -775,7 +782,8 @@ export class PenroSessionController {
     }
     this.reviewSummary = false;
     if (!follow && !decision.shouldNotify) return;
-    const grant = makeGrant(groups, decision, this.tier, prior, this.log, this.policy.est);
+    const decisionForGrant = follow?.kind === "retry" ? { ...decision, isRetry: true } : decision;
+    const grant = makeGrant(groups, decisionForGrant, this.tier, prior, this.log, this.policy.est);
     if (!grant) return;
     // Only a meaningful reduction in the *visible* ranges may interrupt
     // post-fold pacing. Budget for both a checkpoint and the next exchange.
@@ -800,12 +808,12 @@ export class PenroSessionController {
       const active = soloCall(groups, callId);
       if (!this.grant) {
         throw Error(
-          "No current fold notice. Only call live_compact_context with action=fold/replace after receiving a <live_compact_notice>.",
+          'No current fold notice. Only call live_compact_context with action="fold" immediately after receiving a <live_compact_notice>. Do not retry fold now; continue your task normally.',
         );
       }
       if (this.grant.key !== prefixKey(groups.slice(0, -1))) {
         throw Error(
-          "Fold notice expired because context changed since notice. Wait for the next <live_compact_notice>.",
+          "Fold notice expired because context changed since notice. Do not retry fold now; continue your task normally until the next <live_compact_notice>.",
         );
       }
       const plans = planFold(groups, this.grant, changes);
@@ -870,10 +878,19 @@ export class PenroSessionController {
       }));
       return { receipt, foldRecords, savedTokens: totalSaved };
     } catch (error) {
+      const reason = error?.message ?? String(error);
       this.rejectAttempt(
-        error?.message ?? String(error),
-        error?.message !== "Fold must be called alone" && groups.at(-1)?.id,
+        reason,
+        !/^Fold must be called alone\b/.test(reason) && groups.at(-1)?.id,
       );
+      if (this.followUp?.kind === "retry") {
+        throw Error(
+          `${reason} A retry <live_compact_notice> will appear on the next turn; only retry fold if that new notice is present.`,
+        );
+      }
+      if (this.foldPaused() && !/do not retry|continue your task/i.test(reason)) {
+        throw Error(`${reason} ${PAUSED}`);
+      }
       throw error;
     }
   }
@@ -912,6 +929,7 @@ export class PenroSessionController {
             kind: this.followUp.kind,
             scope: serializeScope(this.followUp.scope),
             anchor: this.followUp.anchor,
+            minStep: this.followUp.minStep ?? this.followUp.step,
             step: this.followUp.step,
           }
         : null,
@@ -992,6 +1010,7 @@ export class PenroSessionController {
             kind: snapshot.followUp.kind,
             scope: followScope,
             anchor: snapshot.followUp.anchor,
+            minStep: snapshot.followUp.minStep ?? snapshot.followUp.step,
             step: snapshot.followUp.step,
           }
         : undefined;

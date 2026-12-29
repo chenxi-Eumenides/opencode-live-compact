@@ -86,39 +86,45 @@ function buildInputSchema() {
     properties: {
       action: {
         type: "string",
-        enum: ["read", "find", "fold", "replace", "status"],
+        enum: ["read", "find", "fold", "status"],
         description:
-          "Action to execute. read: fetch archived output by target. find: search a target or search literal queries across completed groups / shadow archives. fold (alias replace): submit ordered fold changes alone. status: report current session state.",
+          "Operation to perform:\n" +
+          "- read: Recall exact original text of an archived item (requires target; optional offset/limit/charOffset).\n" +
+          "- find: Search literal text. Pass target + query to search one archive; pass query without target to search across all shadow archives; pass queries (string[]) without target to search completed conversation turns.\n" +
+          "- fold: Submit stage-fold summaries ONLY immediately after receiving a <live_compact_notice> in the current turn, as the sole tool call (requires changes). Never call fold without a current notice.\n" +
+          "- status: Inspect current Live Compact state, matched model config, and statistics (no other params).",
       },
       target: {
         type: "string",
         minLength: 1,
         maxLength: 300,
         description:
-          "Archive target: toolCallId, cut:id, ingress:id, fold:index, fold:id:catalog, or fold:id#L1-L20.",
+          "Required for action=\"read\"; optional for action=\"find\". Copy the archive ID from a [shadow:...] marker: ingress:<id>, cut:<id>, fold:<id>, fold:<id>:catalog, fold:<id>#L1-L20, or fold:index to list all fold archives.",
       },
       query: {
         type: "string",
         minLength: 1,
         maxLength: MAX_QUERY_CHARS,
-        description: "Literal query (find within target, or across shadow archives when target is omitted).",
+        description:
+          "For action=\"find\": literal search string (searches within target when target is set, or across all shadow archives when target is omitted).",
       },
       queries: {
         type: "array",
         minItems: 1,
         maxItems: 8,
         items: { type: "string", minLength: 1, maxLength: MAX_QUERY_CHARS },
-        description: "1–8 literal queries searched across completed groups (find without target).",
+        description:
+          "For action=\"find\" WITHOUT target: 1–8 literal search strings matched across completed conversation turns.",
       },
-      offset: { type: "integer", minimum: 1, description: "1-based starting line." },
-      limit: { type: "integer", minimum: 1, description: "Maximum lines (or matches)." },
-      charOffset: { type: "integer", minimum: 1, description: "1-based character offset for paging long lines." },
+      offset: { type: "integer", minimum: 1, description: "For action=\"read\": 1-based starting line." },
+      limit: { type: "integer", minimum: 1, description: "For action=\"read\"/\"find\": maximum lines or matches to return." },
+      charOffset: { type: "integer", minimum: 1, description: "For action=\"read\": 1-based character offset for paging long lines (use nextCharOffset from previous response)." },
       changes: {
         type: "array",
         minItems: 1,
         maxItems: MAX_CHANGES,
         description:
-          "Ordered fold changes. Use text:null to delete whole groups. correction/override are experimental only.",
+          "Required for action=\"fold\". 1–8 ordered range changes copied from the current <live_compact_notice>. Each item only needs { start_id, end_id?, text } (use text: null to delete a range). Omit correction/override unless a notice explicitly requests them.",
         items: {
           type: "object",
           additionalProperties: false,
@@ -127,28 +133,30 @@ function buildInputSchema() {
               type: "string",
               minLength: 1,
               maxLength: 256,
-              description: "First group ID from the current notice (or the single group ID).",
+              description: "First group ID of a listed block from the current <live_compact_notice> (e.g. \"r11\").",
             },
             end_id: {
               type: "string",
               minLength: 1,
               maxLength: 256,
-              description: "Last group ID, inclusive. Omit for a single group.",
+              description: "Last group ID of the same listed block, inclusive (e.g. \"r21\"). Omit when folding a single ID.",
             },
             text: {
               anyOf: [
                 { type: "string", minLength: 1, maxLength: 32000 },
                 { type: "null" },
               ],
-              description: "Summary text, or null to delete the whole range.",
+              description: "Concise summary preserving constraints, decisions, evidence, failures, and next actions; or null to delete obsolete work.",
             },
             correction: {
               type: "boolean",
-              description: "Experimental only. Append a factual correction for one summary.",
+              description:
+                "Do NOT set for normal folds (experimental preset only). Omit unless a notice explicitly asks for a factual correction.",
             },
             override: {
               type: "boolean",
-              description: "Experimental only. Permit a non-shrinking rewrite of one summary in place.",
+              description:
+                "Do NOT set for normal folds (experimental preset only). Omit unless a notice explicitly asks for a non-shrinking rewrite.",
             },
           },
           required: ["start_id", "text"],
@@ -238,10 +246,11 @@ export function createLiveCompactContextTool(access, deps = {}) {
   return {
     name: "live_compact_context",
     description:
-      "Read archived output by ingress:id, cut:id, toolCallId, fold:index, fold:id:catalog or fold:id#L1-L20. " +
-      "Find literal query in a target, or queries in completed groups. Only on a current notice, call fold " +
-      "(alias replace) alone with ordered changes. Use text:null to delete whole groups. " +
-      "Use status to inspect current session state and configuration.",
+      "Recall archived tool outputs or submit stage folds for Live Compact.\n" +
+      "- action=\"read\": Requires target (ingress:<id>, cut:<id>, fold:<id>, fold:<id>:catalog, fold:<id>#L1-L20, or fold:index). Optional offset/limit/charOffset.\n" +
+      "- action=\"find\": Search literal text: target + query (inside one archive), query without target (across all shadow archives), or queries without target (across completed turns).\n" +
+      "- action=\"fold\": ONLY call immediately after receiving a <live_compact_notice> in the current turn, as the ONLY tool call, with changes=[{start_id, end_id?, text}] copied from that notice (omit correction/override). Never call fold without a current notice.\n" +
+      "- action=\"status\": Inspect current session Live Compact status and active configuration.",
     options: { codemode: false },
     input: buildInputSchema(),
     async execute(input, toolCtx) {
@@ -277,7 +286,11 @@ export function createLiveCompactContextTool(access, deps = {}) {
             const result = findGroups(items, controller, args, groupsOf);
             return { content: JSON.stringify(result) };
           }
-          if (!args.query) throw new Error("Missing query or queries");
+          if (!args.query) {
+            throw new Error(
+              'action="find" requires "query" (literal string to search shadow archives) or "queries" (1–8 strings to search completed turns).',
+            );
+          }
           const result = withHint(
             recallShadow({ pattern: args.query, limit: args.limit }, sessionId, shadowPath),
             controller,
@@ -286,12 +299,25 @@ export function createLiveCompactContextTool(access, deps = {}) {
           return { content: JSON.stringify(result) };
         }
 
-        if (!args.target || (action === "find" && !args.query)) {
-          throw new Error("Missing target or query");
+        if (action === "read" && !args.target) {
+          throw new Error(
+            'action="read" requires "target" (e.g. "ingress:<id>", "cut:<id>", "fold:<id>", "fold:<id>:catalog", or "fold:index" to list fold archives).',
+          );
+        }
+
+        let effectiveArgs = args;
+        if (action === "find" && !args.query) {
+          if (Array.isArray(args.queries) && args.queries.length === 1 && typeof args.queries[0] === "string" && args.queries[0].trim()) {
+            effectiveArgs = { ...args, query: args.queries[0] };
+          } else {
+            throw new Error(
+              'action="find" with "target" requires "query" (single literal string). Omit "target" if you want to search completed turns with "queries".',
+            );
+          }
         }
 
         let recalled = false;
-        const result = recallShadow({ ...args, toolCallId: args.target }, sessionId, shadowPath, {
+        const result = recallShadow({ ...effectiveArgs, toolCallId: effectiveArgs.target }, sessionId, shadowPath, {
           onRead: blocked
             ? undefined
             : (target, source) => {
@@ -326,14 +352,16 @@ export function createLiveCompactContextTool(access, deps = {}) {
           saveState,
         } = accessed ?? {};
 
-        if (!effectiveConfig?.stageFold) throw new Error("Stage fold disabled");
+        if (!effectiveConfig?.stageFold) throw new Error("Stage fold disabled for this session/model.");
         if (blocked) throw new Error(blockedMessage(blocked));
         if (!controller || typeof controller.commitFoldNow !== "function") {
           throw new Error("Fold controller unavailable");
         }
         const changes = Array.isArray(args.changes) ? args.changes : null;
         if (!changes || changes.length < 1 || changes.length > MAX_CHANGES) {
-          throw new Error("Expected 1–8 changes");
+          throw new Error(
+            'Expected 1–8 changes: pass changes=[{ start_id, end_id?, text }] copied from the current <live_compact_notice>.',
+          );
         }
         const callId = toolCtx?.id;
         if (typeof callId !== "string" || !callId) {
@@ -343,11 +371,24 @@ export function createLiveCompactContextTool(access, deps = {}) {
           throw new Error("Missing persistent session state");
         }
 
-        const outcome = await controller.commitFoldNow(callId, changes, items, {
-          sessionId,
-          shadowPath,
-          shadowMaxBytes,
-        });
+        let outcome;
+        try {
+          outcome = await controller.commitFoldNow(callId, changes, items, {
+            sessionId,
+            shadowPath,
+            shadowMaxBytes,
+          });
+        } catch (error) {
+          // 落盘失败后的 strikes/paused/followUp 状态，避免插件热重载或跨进程后丢失重试上下文。
+          if (typeof saveState === "function") {
+            try {
+              await saveState();
+            } catch {
+              // 不掩盖原始 fold 拒绝错误。
+            }
+          }
+          throw error;
+        }
         const foldRecords = Array.isArray(outcome?.foldRecords)
           ? outcome.foldRecords
           : Array.isArray(outcome?.folds)
@@ -376,7 +417,9 @@ export function createLiveCompactContextTool(access, deps = {}) {
         return { content: JSON.stringify(receipt) };
       }
 
-      throw new Error(`Unknown live_compact_context action: ${String(action)}`);
+      throw new Error(
+        `Unknown live_compact_context action: ${String(action)}. Valid actions: read, find, fold, status.`,
+      );
     },
   };
 }

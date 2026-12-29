@@ -253,8 +253,8 @@ function appendSystemInstructions(event, controller) {
   const lines = [
     INSTRUCTION_TAG,
     "Earlier tool outputs may have been archived behind [shadow:ingress:...], [shadow:cut:...] or [shadow:fold:...] markers.",
-    'Call live_compact_context with action="read" and target="<target>" to recall exact original text (supports offset/limit), or action="find" to search archives. Use action="status" to inspect current session state.',
-    'When a <live_compact_notice> appears, call live_compact_context alone with action="fold" and changes=[{start_id, end_id?, text}] in notice order. Never fold without a notice.',
+    'Use live_compact_context with action="read" + target="<id>" (e.g. ingress:<id>, cut:<id>, fold:<id>, fold:<id>:catalog, or fold:index) to recall exact original text (supports offset/limit/charOffset); action="find" with query/queries to search; action="status" to inspect state.',
+    'ONLY when a <live_compact_notice> appears in the current turn, call live_compact_context alone with action="fold" and changes=[{start_id, end_id?, text}] in notice order (omit correction/override unless instructed). Never call fold without a current notice, and only retry a rejected fold if a new retry <live_compact_notice> appears.',
   ];
   if (contract) lines.push(contract);
   lines.push("</live_compact_instructions>");

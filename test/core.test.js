@@ -58,6 +58,7 @@ import {
   toPenroProjectionFromMessages,
 } from "../src/projection.js";
 import { parseLiveCompactCommand } from "../src/commands.js";
+import { createLiveCompactContextTool } from "../src/context-tool.js";
 
 const tempDirs = [];
 
@@ -1491,6 +1492,114 @@ describe("penro-fold: groupsOf / makeGrant / commitFoldNow", () => {
     assert.equal(result.foldRecords.length, 1);
     assert.equal(result.foldRecords[0].firstSourceId, longId1);
     assert.deepEqual(result.foldRecords[0].coveredGroupIds, ["r" + longId1, "r" + longId2]);
+  });
+
+  test("标准 preset 下允许无害的 correction:false / override:false，仅拒绝 true 或非布尔值，并提示具体原因", () => {
+    const root = makeTempDir();
+    const shadowPath = join(root, "shadow");
+    const sessionId = "session-correction-false";
+    const items = foldNoticeItems();
+
+    // 1) correction: false / override: false 在 preset="latest" 下应视为未启用，正常通过
+    const c1 = makeFoldController();
+    assert.ok(c1.notice(items));
+    const solo1 = [...items, foldSoloItem("solo-cfalse", "call_cfalse")];
+    const ok = c1.commitFoldNow(
+      "call_cfalse",
+      [{ start_id: "r1", end_id: "r2", text: "Summary with explicit false flags.", correction: false, override: false }],
+      solo1,
+      { sessionId, shadowPath },
+    );
+    assert.equal(ok.foldRecords.length, 1);
+
+    // 2) correction: true 在 preset="latest" 下给出可行动错误并提示 retry notice
+    const c2 = makeFoldController();
+    assert.ok(c2.notice(items));
+    const solo2 = [...items, foldSoloItem("solo-ctrue", "call_ctrue")];
+    assert.throws(
+      () =>
+        c2.commitFoldNow(
+          "call_ctrue",
+          [{ start_id: "r1", end_id: "r2", text: "Summary.", correction: true }],
+          solo2,
+          { sessionId, shadowPath },
+        ),
+      /"correction: true" is only supported when preset="experimental".*retry <live_compact_notice>/,
+    );
+    assert.equal(c2.followUp?.kind, "retry");
+    assert.equal(c2.followUp?.minStep, c2.steps);
+    assert.equal(c2.followUp?.step, c2.steps + 1);
+
+    // 3) 非法额外字段明确列出键名
+    const c3 = makeFoldController();
+    assert.ok(c3.notice(items));
+    const solo3 = [...items, foldSoloItem("solo-extra", "call_extra")];
+    assert.throws(
+      () =>
+        c3.commitFoldNow(
+          "call_extra",
+          [{ start_id: "r1", end_id: "r2", text: "Summary.", foo: 1 }],
+          solo3,
+          { sessionId, shadowPath },
+        ),
+      /Invalid change keys \(foo\)/,
+    );
+  });
+
+  test("live_compact_context schema、参数报错与 [shadow:...] 包装目标规范化", async () => {
+    const root = makeTempDir();
+    const sessionId = "session-tool-ergonomics";
+    rememberOriginal(
+      { targetId: "ingress:call_wrap_1", toolCallId: "ingress:call_wrap_1", toolName: "shell", text: "alpha\nbeta\ngamma", archiveKind: "ingress" },
+      sessionId,
+      root,
+    );
+
+    // recallShadow 容忍完整复制 [shadow:ingress:...] 标记
+    const wrapped = recallShadow({ toolCallId: "[shadow:ingress:call_wrap_1]" }, sessionId, root);
+    assert.equal(wrapped.error, undefined);
+    assert.ok(wrapped.text.includes("beta"));
+
+    const wrappedRange = recallShadow({ toolCallId: "[shadow:ingress:call_wrap_1]#L2-L2" }, sessionId, root);
+    assert.equal(wrappedRange.error, undefined);
+    assert.equal(wrappedRange.text, "beta");
+
+    const missing = recallShadow({ toolCallId: "ingress:call_nonexistent" }, sessionId, root);
+    assert.match(missing.error, /target="ingress:call_nonexistent".*fold:index/);
+
+    const tool = createLiveCompactContextTool(async () => ({
+      sessionId,
+      state: {},
+      controller: null,
+      items: [],
+      effectiveConfig: { stageFold: true },
+      shadowPath: root,
+      groupsOf,
+    }));
+
+    // schema 中仅暴露 4 个主 action（不再把重复别名 replace 放到 schema enum 干扰模型）
+    assert.deepEqual(tool.input.properties.action.enum, ["read", "find", "fold", "status"]);
+    assert.match(tool.description, /action="read"/);
+    assert.match(tool.description, /action="fold"/);
+
+    await assert.rejects(
+      () => tool.execute({ action: "read" }, { sessionID: sessionId }),
+      /action="read" requires "target"/,
+    );
+    await assert.rejects(
+      () => tool.execute({ action: "find" }, { sessionID: sessionId }),
+      /action="find" requires "query"/,
+    );
+    await assert.rejects(
+      () => tool.execute({ action: "find", target: "ingress:call_wrap_1", queries: ["a", "b"] }, { sessionID: sessionId }),
+      /action="find" with "target" requires "query"/,
+    );
+    // find + target + 单元素 queries 兜底成功
+    const singleFallback = await tool.execute(
+      { action: "find", target: "ingress:call_wrap_1", queries: ["beta"] },
+      { sessionID: sessionId },
+    );
+    assert.ok(singleFallback.content.includes("beta"));
   });
 });
 

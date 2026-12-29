@@ -125,10 +125,24 @@ function renderArchive(record, catalog) {
   return { ...record, text, lines: text.split("\n").length };
 }
 
+function normalizeShadowTarget(raw) {
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  // 容忍模型直接复制整段标记（如 "[shadow:ingress:call_1]" 或 "[shadow:fold:uuid]#L1-L20"）。
+  const wrapped = /^\[shadow:([^\]]+)\](.*)$/.exec(trimmed);
+  if (wrapped) return `${wrapped[1]}${wrapped[2]}`;
+  return trimmed;
+}
+
 function readTarget(args, sessionId, root, onRead) {
   const { toolCallId, query, offset, limit, charOffset } = args;
-  const parsed = archiveTarget(toolCallId) ?? { key: toolCallId };
-  if (!parsed || parsed.resultSeq !== undefined) return { error: "Invalid archive target" };
+  const normalizedTarget = normalizeShadowTarget(toolCallId);
+  const parsed = archiveTarget(normalizedTarget) ?? { key: normalizedTarget };
+  if (!parsed || parsed.resultSeq !== undefined) {
+    return {
+      error: `Invalid archive target "${String(toolCallId)}". Use ingress:<id>, cut:<id>, fold:<id>, fold:<id>:catalog, fold:<id>#L1-L20, or fold:index.`,
+    };
+  }
   const { key, first, last } = parsed;
   const start = first ? Number(first) : positiveInteger(offset, 1);
   const end = last ? Number(last) : first ? start : undefined;
@@ -161,7 +175,12 @@ function readTarget(args, sessionId, root, onRead) {
       }
     }
   }
-  if (!record) return { error: "当前会话中没有该工具调用的可读备份。", skipped };
+  if (!record) {
+    return {
+      error: `当前会话中没有 target="${key}" 的可读备份。请核对 [shadow:...] 标记中的 ID，或用 action="find"（不带 target）搜索归档，或用 action="read" target="fold:index" 查看折叠目录。`,
+      skipped,
+    };
+  }
   if (query !== undefined) {
     if (typeof query !== "string" || !query || query.length > 512) return { error: "Invalid query" };
     const hits = [];
